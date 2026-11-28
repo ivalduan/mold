@@ -6,8 +6,8 @@
 //!
 //! **What the double does and does not prove.** It is only the transport: the
 //! "remote" command is executed by a real POSIX shell on this machine, in a real
-//! directory named by the profile's `run_root`, so job control, the pgid file, the
-//! cancel sentinel and `kill -9 -<pgid>` are the real ones. On Unix the double also
+//! directory named by the profile's `run_root`, so the process group, the pgid file,
+//! the cancel sentinel and `kill -9 -<pgid>` are the real ones. On Unix the double also
 //! puts that shell in **its own process group**, so killing the client (which the
 //! executor's local process-tree kill does) cannot end the "remote" side: only the
 //! second `ssh` can, which is the point of the design. On Windows the local kill is a
@@ -16,6 +16,13 @@
 //! that could have. What no double can prove — that a real `sshd` accepts this
 //! command line, and that a real remote shell behaves as scripted — needs a real
 //! host; see crates/jobs/CLAUDE.md.
+//!
+//! The group these tests check is made by a syscall (`setsid`, or `perl` where that
+//! command is missing — Git Bash, for instance), never by the shell's job control:
+//! `set -m` is silently ignored by dash with no controlling terminal, which is the
+//! defect Linux CI caught here. `crates/jobs/src/ssh.rs` has the full account, and
+//! its `the_wrapper_and_the_kill_script_really_kill_a_worker_and_its_child` is the
+//! regression test for it, one level below these.
 //!
 //! The graph, the worker node and the fixtures are [`common`], shared with
 //! `local_executor.rs`: both flavours are measured the same way.
@@ -55,6 +62,25 @@ fn ssh_profile(host: &str, remote_root: &Path, slots: u32, extra: &str) -> Profi
         root = toml_path(remote_root),
         ssh = toml_path(Path::new(env!("CARGO_BIN_EXE_mock-ssh"))),
         scp = toml_path(Path::new(env!("CARGO_BIN_EXE_mock-scp"))),
+    ))
+}
+
+/// `[executor.box]` on a *shared filesystem*: the host's view of this executor's run
+/// root is `root`, so nothing is staged — and the run is then the only command the
+/// executor sends. `scp_program` names a program that does not exist, so any attempt
+/// to stage would fail the item instead of passing quietly.
+fn shared_fs_profile(host: &str, root: &Path) -> Profiles {
+    profiles(&format!(
+        "[executor.box]\n\
+         type = \"ssh\"\n\
+         host = \"{host}\"\n\
+         slots = 1\n\
+         shared_fs = \"{root}\"\n\
+         ssh_program = \"\\\"{ssh}\\\"\"\n\
+         scp_program = \"mold-no-such-scp\"\n\
+         connect_timeout_s = 5\n",
+        root = toml_path(root),
+        ssh = toml_path(Path::new(env!("CARGO_BIN_EXE_mock-ssh"))),
     ))
 }
 
@@ -440,6 +466,46 @@ fn a_worker_that_is_not_installed_on_the_host_says_so() {
 }
 
 #[test]
+fn a_host_that_cannot_make_a_process_group_refuses_to_run_the_worker() {
+    if !have_shell("ssh without setsid or perl") {
+        return;
+    }
+    let tmp = TempDir::new("ssh-bare");
+    let shared = Arc::new(Shared::default());
+    let reg = registry(1, &shared);
+    // A `bare…` host gives the command it runs an empty `PATH`, and a `shared_fs`
+    // profile sends exactly one command — the run — so that is the one stripped. The
+    // wrapper reaches its check with builtins alone (`cd`, `command -v`, `echo`),
+    // finds neither `setsid` nor `perl`, and refuses to start the worker: a run that
+    // cannot be killed as a group (ADR-0009 §7) would risk the orphan Linux CI
+    // caught when the group came from the shell's job control.
+    let ex = Executors::new(
+        shared_fs_profile("bare-box", &tmp.0.join("box")),
+        workers(),
+        &tmp.0,
+    );
+    let g = graph(&reg, Some("box"), &[("samples", 1i64.into())]);
+    let cache = Arc::new(MemoryCache::new());
+    let items = engine(&ex, &reg, cache.clone(), &g).cook(&g, &[]).unwrap();
+    let it = &items.items(&id("cofold"))[0];
+    assert!(cache.get(&it.key).is_none(), "nothing refused is cached");
+    let e = it
+        .error
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    assert_eq!(it.state, ItemState::Failed, "{e}");
+    for w in [
+        "neither `setsid`",
+        "nor `perl`",
+        "process group",
+        "nothing was run",
+    ] {
+        assert!(e.contains(w), "{e:?} should mention {w:?}");
+    }
+}
+
+#[test]
 fn a_connection_that_drops_mid_stream_fails_the_item() {
     if !have_shell("ssh dropped connection") {
         return;
@@ -530,23 +596,12 @@ fn a_shared_filesystem_profile_runs_the_worker_in_the_run_directory_and_stages_n
     let shared = Arc::new(Shared::default());
     let reg = registry(1, &shared);
     // `shared_fs` is the host's view of *this* executor's run root, so the remote run
-    // directory is the local one. `scp_program` names a program that does not exist:
-    // if anything tried to stage, the item would fail.
-    let root = tmp.0.join("box");
-    let mut p = ssh_profile("gpu-box", &tmp.0.join("unused"), 1, "");
-    p.add_toml(
-        &format!(
-            "[executor.box]\ntype = \"ssh\"\nhost = \"gpu-box\"\nslots = 1\n\
-             shared_fs = \"{}\"\n\
-             ssh_program = \"\\\"{}\\\"\"\n\
-             scp_program = \"mold-no-such-scp\"\nconnect_timeout_s = 5\n",
-            toml_path(&root),
-            toml_path(Path::new(env!("CARGO_BIN_EXE_mock-ssh"))),
-        ),
-        Path::new("shared.toml"),
-    )
-    .unwrap();
-    let ex = Executors::new(p, workers(), &tmp.0);
+    // directory is the local one and nothing is staged.
+    let ex = Executors::new(
+        shared_fs_profile("gpu-box", &tmp.0.join("box")),
+        workers(),
+        &tmp.0,
+    );
     let g = graph(&reg, Some("box"), &[("samples", 2i64.into())]);
     let items = engine(&ex, &reg, Arc::new(MemoryCache::new()), &g)
         .cook(&g, &[])

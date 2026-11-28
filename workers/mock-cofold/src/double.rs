@@ -41,6 +41,10 @@ pub enum HostMode {
     /// Forward this many lines of the worker's stdout, then die like a dropped
     /// connection, leaving the "remote" side running.
     Drop(usize),
+    /// A host with nothing on its `PATH`: no `setsid`, no `perl`, so the remote
+    /// wrapper cannot give the worker its own process group and refuses to start it
+    /// rather than risk an orphan (ADR-0009 §7).
+    Bare,
 }
 
 impl HostMode {
@@ -53,6 +57,8 @@ impl HostMode {
             Self::Denied
         } else if host.starts_with("drop") {
             Self::Drop(DROP_AFTER)
+        } else if host.starts_with("bare") {
+            Self::Bare
         } else {
             Self::Ok
         }
@@ -69,7 +75,7 @@ impl HostMode {
                 format!("{destination}: Permission denied (publickey,keyboard-interactive)."),
                 255,
             )),
-            Self::Ok | Self::Drop(_) => None,
+            Self::Ok | Self::Drop(_) | Self::Bare => None,
         }
     }
 }
@@ -174,6 +180,7 @@ mod tests {
         assert_eq!(HostMode::of("me@unreachable-1"), HostMode::Unreachable);
         assert_eq!(HostMode::of("denied"), HostMode::Denied);
         assert_eq!(HostMode::of("drop"), HostMode::Drop(DROP_AFTER));
+        assert_eq!(HostMode::of("bare-box"), HostMode::Bare);
         assert_eq!(HostMode::of("ok").refuse("ok"), None);
         assert_eq!(HostMode::of("denied").refuse("x").unwrap().1, 255);
     }

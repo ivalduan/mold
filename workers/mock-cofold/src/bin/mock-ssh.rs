@@ -16,7 +16,9 @@
 //!   process-tree kill does) leaves the "remote" side running — which is exactly the
 //!   case the remote kill has to handle, and what this double exists to prove.
 //! - `PATH` for the child starts with this binary's own directory, so the "remote"
-//!   host has `mock-cofold` and nothing else of ours.
+//!   host has `mock-cofold` and nothing else of ours. A `bare…` host gets *only*
+//!   that directory, so it has neither `setsid` nor `perl` and the wrapper refuses
+//!   to start the worker.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
@@ -57,9 +59,11 @@ fn main() {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let path = std::env::var_os("PATH").unwrap_or_default();
         let mut dirs = vec![dir.to_path_buf()];
-        dirs.extend(std::env::split_paths(&path));
+        if mode != HostMode::Bare {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            dirs.extend(std::env::split_paths(&path));
+        }
         if let Ok(joined) = std::env::join_paths(dirs) {
             cmd.env("PATH", joined);
         }

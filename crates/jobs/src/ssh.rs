@@ -23,7 +23,9 @@
 //! so the two flavours cannot drift apart.
 //!
 //! The remote side needs a POSIX login shell (`sh`, `bash`, `dash`, `ksh`, `zsh`),
-//! `cat`/`rm`/`mkdir`/`kill` and nothing installed by Mold.
+//! `cat`/`rm`/`mkdir`/`kill`, and **`setsid` (util-linux) or `perl`** — one of those
+//! two makes the worker's process group with a syscall, which the shell cannot be
+//! asked to do reliably (see [`run_script`]). Nothing is installed by Mold.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -558,6 +560,11 @@ fn hint(status: Option<ExitStatus>, host: &str, worker: &str) -> String {
              `executable` must be on the remote PATH)"
         ),
         126 => format!("; the remote run directory or `{worker}` could not be used on `{host}`"),
+        125 => format!(
+            "; `{host}` has neither `setsid` (util-linux) nor `perl`, so a cancelled or \
+             timed-out run could not be killed as a process group there (ADR-0009 §7); \
+             nothing was run"
+        ),
         143 => "; the run was cancelled before the worker started".into(),
         _ => String::new(),
     }
@@ -588,6 +595,13 @@ fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// `setsid(2)` and then the worker, for a host with no `setsid` command. A real
+/// syscall, in one line, with no single quote in it (so it sits inside the remote
+/// script's quoting) and no fork, so the pid the wrapper records is the worker's.
+/// 125 if the syscall fails, 127 if the worker cannot be executed — the same codes
+/// the shell would use.
+const PERL_SETSID: &str = "use POSIX; exit 125 unless setsid() > 0; exec @ARGV; exit 127;";
+
 /// Where one attempt lives on the host: `<root>/<item key>/<attempt>`, mirroring the
 /// local run directory under the executor's run root. With `shared_fs`, the root is
 /// the host's view of *this machine's* run root, so the paths name the same files
@@ -614,13 +628,30 @@ fn remote_paths(target: &SshTarget, key_hex: &str, attempt: &str) -> Remote {
 /// - `exec 3<&0` + `<&3`: a background command's stdin is `/dev/null` in a shell
 ///   without job control, and the `JobSpec` arrives on stdin. The explicit
 ///   redirection settles it in every shell.
-/// - `set -m` + `&`: job control gives the worker its **own process group**, whose
-///   id is its pid, so one `kill` reaches everything it spawns.
+/// - **A syscall, and `set +m`, make the process group** — *not* the shell's job
+///   control, which cannot be relied on here. `set -m` in a shell with no
+///   controlling terminal is silently ignored by dash: `setjobctl()` opens
+///   `/dev/tty`, failing that probes fds 0/1/2 with `isatty()`, and with no tty
+///   anywhere (`ssh` without a pty: three pipes) warns "can't access tty; job
+///   control turned off" and clears `mflag`. The background job then stays in the
+///   *shell's* group, `$!` is a bare pid, `kill -9 -$!` is `ESRCH`, and a worker's
+///   children survive a cancel. That is a real defect this wrapper shipped with and
+///   Linux CI caught: both workers died (the bare-pid fallback) and both of their
+///   children lived. `setsid`, or [`PERL_SETSID`] where the command is missing,
+///   makes the group with the `setsid(2)` syscall instead — exactly what the local
+///   flavour does with `process_group(0)` — so the worker's pid *is* its pgid and
+///   sid on dash, bash, ash, ksh and zsh alike, tty or no tty. `set +m` keeps job
+///   control off so the background child is never already a group leader, which is
+///   the one case where `setsid` would fork and the pid we record would not be the
+///   worker's.
+/// - neither on the host → **exit 125 before the worker starts**. Without a group,
+///   cancellation could not honour ADR-0009 §7, and a silent orphan is worse than a
+///   clear refusal.
 /// - the two `cancel` checks, around writing the pgid file, close the race with
 ///   [`kill_script`] from both sides: whichever of the two is first, the worker is
 ///   either killed by its group or never started (see `kill_script`).
 /// - `kill` after `wait`: whatever the worker left running dies with it, remotely as
-///   locally.
+///   locally. This needs the real group too — it was equally broken before.
 /// - `rm -rf` of the staged inputs, only on success: the copy back then carries the
 ///   artifacts and not the inputs we just sent.
 fn run_script(remote: &Remote, argv: &[String], stage: &[String]) -> String {
@@ -632,11 +663,19 @@ fn run_script(remote: &Remote, argv: &[String], stage: &[String]) -> String {
     // abort the wrapper half way and leave the worker unsupervised.
     let mut s = format!(
         "set +e\n\
+         set +m\n\
          exec 3<&0\n\
          cd {dir} || {{ echo \"mold: no run directory {dir}\" >&2; exit 126; }}\n\
-         set -m\n\
          if [ -e {cancel} ]; then exit 143; fi\n\
-         {argv} <&3 &\n\
+         if command -v setsid >/dev/null 2>&1; then\n\
+         setsid {argv} <&3 &\n\
+         elif command -v perl >/dev/null 2>&1; then\n\
+         perl -e '{PERL_SETSID}' -- {argv} <&3 &\n\
+         else\n\
+         echo \"mold: this host has neither setsid (util-linux) nor perl, so a \
+         cancelled run could not be killed as a process group\" >&2\n\
+         exit 125\n\
+         fi\n\
          w=$!\n\
          echo \"$w\" > {pgid} || :\n\
          if [ -e {cancel} ]; then kill -9 -\"$w\" 2>/dev/null || :; fi\n\
@@ -665,14 +704,21 @@ fn run_script(remote: &Remote, argv: &[String], stage: &[String]) -> String {
 ///   starting the worker or kills the group itself right after starting it.
 ///
 /// It always exits 0: a run being abandoned must not be reported as a kill failure.
-/// The group form comes first; the bare pid is the fallback for a remote shell
-/// without job control.
+///
+/// **Only the group form.** This used to kill the bare pid as well, "as a fallback
+/// for a shell without job control", and that fallback is what hid the defect
+/// described in [`run_script`]: on a host where no group had been created, killing
+/// the pid ended the worker and left its children, while the controller saw a worker
+/// that had died and concluded the kill had worked. [`run_script`] now guarantees the
+/// group (`setsid`, or it refuses to start), so a bare-pid kill could only paper over
+/// a group that is not there — and a surviving worker is a loud failure, which is
+/// what we want.
 fn kill_script(remote: &Remote) -> String {
     format!(
         "set +e\n\
          : > {cancel} 2>/dev/null || :\n\
          p=$(cat {pgid} 2>/dev/null)\n\
-         if [ -n \"$p\" ]; then kill -9 -\"$p\" 2>/dev/null || :; kill -9 \"$p\" 2>/dev/null || :; fi\n\
+         if [ -n \"$p\" ]; then kill -9 -\"$p\" 2>/dev/null || :; fi\n\
          exit 0\n",
         cancel = sq(&remote.cancel),
         pgid = sq(&remote.pgid)
@@ -786,11 +832,18 @@ mod tests {
         assert_eq!(
             script,
             "set +e\n\
+             set +m\n\
              exec 3<&0\n\
              cd '.mold/runs/ab12/0' || { echo \"mold: no run directory '.mold/runs/ab12/0'\" >&2; exit 126; }\n\
-             set -m\n\
              if [ -e '.mold/runs/ab12/0.cancel' ]; then exit 143; fi\n\
-             'python' '-m' 'w' <&3 &\n\
+             if command -v setsid >/dev/null 2>&1; then\n\
+             setsid 'python' '-m' 'w' <&3 &\n\
+             elif command -v perl >/dev/null 2>&1; then\n\
+             perl -e 'use POSIX; exit 125 unless setsid() > 0; exec @ARGV; exit 127;' -- 'python' '-m' 'w' <&3 &\n\
+             else\n\
+             echo \"mold: this host has neither setsid (util-linux) nor perl, so a cancelled run could not be killed as a process group\" >&2\n\
+             exit 125\n\
+             fi\n\
              w=$!\n\
              echo \"$w\" > '.mold/runs/ab12/0.pgid' || :\n\
              if [ -e '.mold/runs/ab12/0.cancel' ]; then kill -9 -\"$w\" 2>/dev/null || :; fi\n\
@@ -800,8 +853,134 @@ mod tests {
              if [ \"$r\" = 0 ]; then rm -rf 'l.sdf' || :; fi\n\
              exit \"$r\"\n"
         );
+        // The worker's process group never comes from the shell's job control.
+        assert!(!script.contains("set -m"), "{script}");
         // Nothing to trim when the node staged the whole run directory.
         assert!(!run_script(&r, &["w".into()], &[]).contains("rm -rf"));
+    }
+
+    /// A POSIX shell to run the two scripts with, for the test below: `$MOLD_TEST_SH`,
+    /// `sh` on `PATH`, `/bin/sh`. Every Unix has the last one, so that test never
+    /// skips on the platform that matters.
+    fn a_posix_shell() -> Option<PathBuf> {
+        if let Some(sh) = std::env::var_os("MOLD_TEST_SH").filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(sh);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for dir in std::env::split_paths(&path) {
+            for name in ["sh", "sh.exe"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        Some(PathBuf::from("/bin/sh")).filter(|p| p.is_file())
+    }
+
+    /// **The regression test for the defect Linux CI caught.** It runs the two scripts
+    /// as written, in a real POSIX shell, against a "worker" that spawns a child, and
+    /// asserts the kill reaches *both*. Nothing here is mocked: no executor, no `ssh`,
+    /// no double, no process-tree kill of our own that could do the job instead — so
+    /// if the group is not real, the child lives and this fails.
+    ///
+    /// On the shipped wrapper before this test existed, the child survived on any host
+    /// whose shell had no controlling terminal (dash turns job control off there).
+    ///
+    /// Liveness is checked by asking the shell (`kill -0`), not `pid_alive`: the pids
+    /// in play are the shell's, which on Windows are an emulation's, not the OS's.
+    #[test]
+    fn the_wrapper_and_the_kill_script_really_kill_a_worker_and_its_child() {
+        let Some(sh) = a_posix_shell() else {
+            if cfg!(unix) {
+                panic!("every Unix has /bin/sh: this test must not skip here");
+            }
+            eprintln!("skipped: no POSIX shell to run the remote scripts with");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("mold-pgroup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let slash = dir.to_string_lossy().replace('\\', "/");
+        let remote = Remote {
+            dir: slash.clone(),
+            parent: slash.clone(),
+            pgid: format!("{slash}/0.pgid"),
+            cancel: format!("{slash}/0.cancel"),
+            staged: true,
+        };
+        // A worker in two lines of shell: it records its own pid and a child's, then
+        // waits for ever. Both must die, and neither ever writes to stdout, so no
+        // broken pipe can end them for us.
+        let worker = "sleep 600 & echo $! > child.pid; echo $$ > worker.pid; wait";
+        let run = run_script(&remote, &["sh".into(), "-c".into(), worker.into()], &[]);
+
+        let mut child = Command::new(&sh)
+            .arg("-c")
+            .arg(&run)
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the wrapper");
+        // Wait for the worker *and* its child to exist: gated on their own pid files,
+        // never on a sleep.
+        let pid = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while pid("worker.pid").is_none() || pid("child.pid").is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the wrapper never started the worker: {run}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (worker_pid, child_pid) = (pid("worker.pid").unwrap(), pid("child.pid").unwrap());
+        // The shell's own view of whether a pid is alive.
+        let alive = |p: i64| {
+            Command::new(&sh)
+                .arg("-c")
+                .arg(format!("kill -0 {p} 2>/dev/null"))
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        assert!(alive(worker_pid) && alive(child_pid), "both are running");
+
+        let kill = Command::new(&sh)
+            .arg("-c")
+            .arg(kill_script(&remote))
+            .current_dir(&dir)
+            .status()
+            .expect("run the kill script");
+        assert!(kill.success(), "the kill script always exits 0");
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while alive(worker_pid) || alive(child_pid) {
+            assert!(
+                Instant::now() < deadline,
+                "the remote kill left {} alive",
+                if alive(child_pid) {
+                    "the worker's child"
+                } else {
+                    "the worker"
+                }
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            std::path::Path::new(&remote.cancel).is_file(),
+            "the sentinel is written before the pgid is read"
+        );
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

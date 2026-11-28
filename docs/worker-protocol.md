@@ -58,7 +58,7 @@ Score keys should use the pose-table column names (`plddt`, `iptm`, `affinity_pr
 | hangs | the node's `timeout` (engine) cancels it; the tree is killed |
 | writes no event within 60 s of starting (or the node's `timeout`, if longer) | fails; the tree is killed |
 
-Over SSH the same table holds, with the transport's own failures named from `ssh`'s exit status: 255 (host unreachable, authentication refused, or the connection dropped mid-run), 127 (the worker's executable is not on the remote `PATH`), 126 (the remote run directory or the worker could not be used), 143 (cancelled before the worker started).
+Over SSH the same table holds, with the transport's own failures named from `ssh`'s exit status: 255 (host unreachable, authentication refused, or the connection dropped mid-run), 127 (the worker's executable is not on the remote `PATH`), 126 (the remote run directory or the worker could not be used), 125 (the host has neither `setsid` nor `perl`, so nothing was run), 143 (cancelled before the worker started).
 
 ## Manifest (`workers/<name>/manifest.toml`)
 Schema and validation: [crates/jobs/src/manifest.rs](../crates/jobs/src/manifest.rs). Unknown keys are refused.
@@ -82,7 +82,7 @@ Decided in [ADR-0009](../adr/0009-execution-flavours.md): this protocol is the p
 A worker needs nothing new to run on a remote host; what follows is what the host needs.
 
 - The worker is started by the **system `ssh` client** (`-T`, so no pty: a pty would rewrite the event stream), with the `JobSpec` on stdin and the NDJSON on stdout, exactly as locally. `BatchMode=yes`: a host that would prompt for a credential fails instead.
-- The host needs a **POSIX login shell** (`sh`, `bash`, `dash`, `ksh`, `zsh`) with job control, and `cat`/`rm`/`mkdir`/`kill`. Mold installs nothing.
+- The host needs a **POSIX login shell** (`sh`, `bash`, `dash`, `ksh`, `zsh`), `cat`/`rm`/`mkdir`/`kill`, and **`setsid` (util-linux) or `perl`** — one of those two gives the worker its own process group with a syscall, which is what makes a cancelled run killable. The shell's own job control is *not* used for it: dash silently turns job control off when it has no controlling terminal, which is always the case here (`ssh` without a pty), and the worker's children then survive a cancel. A host with neither tool is refused before the worker starts, rather than run a job that could not be stopped. Mold installs nothing.
 - The worker's `executable` must be on the **remote** `PATH` (or be an absolute path): the controller's worker search path says nothing about the host. A missing one is reported as such (the remote shell's 127).
 - **The run directory is staged** (ADR-0009 §3): the node's declared inputs are copied to `<run_root>/<item key>/<attempt>` on the host before the run, and the artifacts are copied back after it, so the worker still sees every path relative to its working directory. `run_root` defaults to `~/.mold/runs`. A profile with `shared_fs` skips the copying.
 - `job.json`, `events.ndjson` and `stderr.log` stay on the **controller**; they are not written on the host. The executor also writes `ssh.log` (what the clients printed) and, if it had to kill the run, `ssh-kill.log`.
