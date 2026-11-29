@@ -17,6 +17,7 @@ The interaction mode is doing real work here: GPL tools are acceptable only as *
 | arrow | nodes, ui-panels | Apache-2.0 (_verify_) | linked | planned |
 | kiddo 6.3 (default features off: no rayon) | geom | MIT OR Apache-2.0 (verified: crates.io metadata) | linked | in use |
 | toml 1.2 (default features: parse, serde, display) | recipe | MIT OR Apache-2.0 (verified: crates.io metadata + LICENSE-MIT/LICENSE-APACHE in the crate) | linked | in use; already in the tree as a build-dependency of gpui-fast (embed-resource) |
+| clap 4.6 (builder API; default features off: no `color`, no `suggestions`, no `derive`) | cli (`mold` argument parsing, `--help`, usage errors) | MIT OR Apache-2.0 (verified: crates.io metadata + LICENSE-MIT and LICENSE-APACHE in clap, clap_builder and clap_lex) | linked | in use; already in the lock through criterion, and the trimmed features add no new crate |
 | proptest 1.12 | geom (dev-dependency) | MIT OR Apache-2.0 (verified: crates.io metadata) | linked into tests only | in use |
 | criterion 0.8 (default features off: no rayon, no plotters) | geom, mol, render (dev-dependency) | Apache-2.0 OR MIT (verified: crates.io metadata) | linked into benches only | in use |
 | rdkit-sys → RDKit | chem (feature `rdkit`) | BSD-3-Clause (_verify_) | linked (FFI) | planned (ADR-0006) |
