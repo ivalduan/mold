@@ -128,20 +128,22 @@ pub fn covalent_radius(element: Element) -> f32 {
 }
 
 /// Linear RGB(A) colour of an element: Jmol's CPK palette, carbon a little
-/// lighter so it reads on a dark background. Unlisted elements are pink.
+/// lighter so it reads on a dark background, and nitrogen, oxygen and
+/// sulfur a little softer than Jmol's (pure CPK red and blue are harsh under
+/// occlusion lighting and in print). Unlisted elements are pink.
 pub fn element_color(element: Element) -> [f32; 4] {
     let srgb: u32 = match element.atomic_number() {
         1 => 0xffffff,
         5 => 0xffb5b5,
         6 => 0xa0a0a0,
-        7 => 0x3050f8,
-        8 => 0xff0d0d,
+        7 => 0x4068e8,
+        8 => 0xec3a2e,
         9 => 0x90e050,
         11 => 0xab5cf2,
         12 => 0x8aff00,
         14 => 0xf0c8a0,
         15 => 0xff8000,
-        16 => 0xffff30,
+        16 => 0xf5cf3a,
         17 => 0x1ff01f,
         19 => 0x8f40d4,
         20 => 0x3dff00,

@@ -67,8 +67,8 @@ fn frame(c: &mut Criterion) {
         }
     };
     eprintln!("adapter: {}", gpu.adapter_name());
-    let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let target = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut target = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT);
     let mut group = c.benchmark_group("frame_500_poses_1920x1080");
     group
         .sample_size(30)
@@ -76,7 +76,7 @@ fn frame(c: &mut Criterion) {
     for (name, spread) in [("grid", true), ("superimposed", false)] {
         let arena = poses(spread);
         let bonds = guess_bonds(&arena);
-        let scene = Scene::new(&gpu.device, &renderer, &arena, &bonds).expect("scene");
+        let mut scene = Scene::new(&gpu.device, &renderer, &arena, &bonds).expect("scene");
         eprintln!(
             "{name}: {} poses, {} atoms, {} bonds",
             scene.pose_count(),
@@ -84,14 +84,14 @@ fn frame(c: &mut Criterion) {
             scene.bond_count()
         );
         let camera = OrbitCamera::framing(
-            scene.visible_bounds(&arena).unwrap(),
+            scene.visible_bounds().unwrap(),
             WIDTH as f32 / HEIGHT as f32,
         );
         for representation in [Representation::BallAndStick, Representation::SpaceFilling] {
             let params = FrameParams::new(camera, representation);
             group.bench_function(format!("{name}/{representation:?}"), |b| {
                 b.iter(|| {
-                    target.render(&gpu.device, &gpu.queue, &renderer, &scene, &params);
+                    target.render(&gpu.device, &gpu.queue, &mut renderer, &mut scene, &params);
                     gpu.wait();
                 })
             });

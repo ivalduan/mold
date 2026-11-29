@@ -16,6 +16,7 @@ use mold_mol::{Arena, PoseId};
 
 use crate::camera::OrbitCamera;
 use crate::gpu::Gpu;
+use crate::look::Look;
 use crate::renderer::{FrameParams, FrameTargets, Pick, Renderer, pick};
 use crate::scene::Scene;
 use crate::style::Representation;
@@ -69,6 +70,10 @@ pub enum Msg {
         bonds: Vec<[u32; 2]>,
     },
     SetRepresentation(Representation),
+    /// Lighting, silhouettes, fog, background, antialiasing samples.
+    SetLook(Look),
+    /// Parallel (`true`) or perspective projection.
+    SetOrthographic(bool),
     /// Draw every pose (`None`) or only one.
     ShowOnly(Option<PoseId>),
     /// Frame the visible poses.
@@ -261,6 +266,7 @@ struct RenderLoop {
     loaded: Option<Loaded>,
     camera: OrbitCamera,
     representation: Representation,
+    look: Look,
     selected: Option<u32>,
     fit_pending: bool,
     visible: bool,
@@ -290,6 +296,7 @@ impl RenderLoop {
             loaded: None,
             camera: OrbitCamera::default(),
             representation: Representation::default(),
+            look: Look::default(),
             selected: None,
             fit_pending: false,
             visible: true,
@@ -336,8 +343,12 @@ impl RenderLoop {
         self.surface.is_some() && self.config.width > 1 && self.config.height > 1
     }
 
+    /// A frame is wanted when something changed, or while a still view is
+    /// still converging (antialiasing samples, occlusion being baked).
     fn wants_frame(&self) -> bool {
-        self.visible && self.ready() && (self.dirty || self.spin)
+        let converging =
+            self.loaded.is_some() && self.targets.as_ref().is_none_or(|t| !t.converged());
+        self.visible && self.ready() && (self.dirty || self.spin || converging)
     }
 
     fn size(&self) -> (f32, f32) {
@@ -377,6 +388,18 @@ impl RenderLoop {
             Msg::SetRepresentation(representation) => {
                 self.representation = representation;
                 self.dirty = true;
+            }
+            Msg::SetLook(look) => {
+                self.look = look;
+                self.dirty = true;
+            }
+            Msg::SetOrthographic(orthographic) => {
+                if self.camera.orthographic != orthographic {
+                    self.camera.orthographic = orthographic;
+                    // Keep the framing: refit what is shown.
+                    self.fit_pending = true;
+                    self.dirty = true;
+                }
             }
             Msg::ShowOnly(pose) => {
                 if let Some(loaded) = &mut self.loaded {
@@ -552,7 +575,7 @@ impl RenderLoop {
         self.fit_pending = false;
         let (width, height) = self.size();
         if let Some(loaded) = &self.loaded
-            && let Some(bounds) = loaded.scene.visible_bounds(&loaded.arena)
+            && let Some(bounds) = loaded.scene.visible_bounds()
         {
             self.camera.fit(bounds, width / height);
         }
@@ -595,19 +618,21 @@ impl RenderLoop {
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let params = FrameParams {
             selected: self.selected,
+            look: self.look,
             ..FrameParams::new(self.camera, self.representation)
         };
-        let targets = self.targets.as_ref().expect("created above");
-        match &self.loaded {
+        let targets = self.targets.as_mut().expect("created above");
+        match &mut self.loaded {
             Some(loaded) => self.renderer.draw(
+                &self.gpu.device,
                 &self.gpu.queue,
                 &mut encoder,
-                &loaded.scene,
+                &mut loaded.scene,
                 &params,
                 &view,
                 targets,
             ),
-            None => clear(&mut encoder, &view),
+            None => clear(&mut encoder, &view, self.look.background),
         }
         self.gpu.queue.submit([encoder.finish()]);
         self.gpu.queue.present(frame);
@@ -670,8 +695,8 @@ impl RenderLoop {
 }
 
 /// An empty frame before a scene is loaded.
-fn clear(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
-    let [r, g, b] = crate::renderer::DEFAULT_CLEAR.map(f64::from);
+fn clear(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, background: [f32; 3]) {
+    let [r, g, b] = background.map(f64::from);
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("clear"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
