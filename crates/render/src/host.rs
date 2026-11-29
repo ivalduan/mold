@@ -160,11 +160,7 @@ impl RenderHost {
     /// Creates the instance on `backends` (the viewport backend's, e.g. DX12
     /// on Windows), the device, and the render thread.
     pub fn new(backends: wgpu::Backends, events: Sender<Event>) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let gpu = Gpu::from_instance(&instance, None, "mold viewport")
+        let (instance, gpu) = Gpu::create(backends, "mold viewport")
             .map_err(|e| format!("{e} (backends {backends:?})"))?;
         let adapter = gpu.adapter_name();
         let config = surface_config();

@@ -36,7 +36,7 @@ mod style;
 
 pub use bonds::{BOND_TOLERANCE, MIN_BOND_LENGTH, guess_bonds, guess_bonds_in};
 pub use camera::{BoundingSphere, OrbitCamera, Ray};
-pub use gpu::{Gpu, GpuError};
+pub use gpu::{DXC_ENV, Gpu, GpuError, find_dxc};
 pub use layer::{AtomClass, AtomSet, ColorScheme, Layer, PoseScope, Style, classify, preset};
 pub use look::{DEFAULT_BACKGROUND, Lighting, Look, MAX_OCCLUSION_DIRECTIONS, OcclusionQuality};
 pub use renderer::{
