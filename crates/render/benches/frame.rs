@@ -3,10 +3,12 @@
 //! baked, steady-state accumulation frames). Measures GPU frame time as
 //! submit + wait. Budget: 16.6 ms per frame **for 500 poses superimposed
 //! over a shared receptor** (`shared/…`: pose 0's polymer drawn once in the
-//! named representation, every pose's ligand in ball & stick). Full
+//! named representation, every pose's ligand in ball & stick; `shared/preset`
+//! is `preset::shared_receptor`: cartoon, pocket side chains around all 500
+//! ligands, the ligands). Full
 //! complexes side by side (`grid/…`) and superimposed (`superimposed/…`)
 //! are measured too; the second is shown on demand and not held to the
-//! budget. Cartoon ribbons are not in mold-render yet.
+//! budget.
 //!
 //! ```text
 //! cargo bench -p mold-render --bench frame
@@ -85,6 +87,7 @@ fn frame(c: &mut Criterion) {
     let ball = Representation::BallAndStick;
     let spheres = Representation::SpaceFilling;
     let sticks = Representation::Sticks;
+    let cartoon = Representation::Cartoon;
     let shared = |receptor: Representation| {
         vec![
             Layer::new(AtomSet::Polymer, Style::element(receptor)).only(PoseId(0)),
@@ -115,12 +118,15 @@ fn frame(c: &mut Criterion) {
             vec![
                 ("BallAndStick", preset::whole(ball)),
                 ("SpaceFilling", preset::whole(spheres)),
+                ("Cartoon", preset::whole(cartoon)),
             ],
         ),
         (
             "shared",
             false,
             vec![
+                ("Cartoon", shared(cartoon)),
+                ("preset", preset::shared_receptor(PoseId(0))),
                 ("Sticks", shared(sticks)),
                 ("BallAndStick", shared(ball)),
                 ("SpaceFilling", shared(spheres)),

@@ -31,6 +31,7 @@ mod look;
 pub mod ray;
 mod renderer;
 mod scene;
+pub mod secondary;
 mod shadow;
 mod style;
 
@@ -46,5 +47,6 @@ pub use renderer::{
 pub use scene::{Scene, SceneError};
 pub use style::{
     B_FACTOR_RAMP, CHAIN_PALETTE, LIGAND_CARBON, PLDDT_PALETTE, Radii, Representation,
-    STICK_RADIUS, covalent_radius, element_color, element_srgb, srgb_hex_to_linear, vdw_radius,
+    SECONDARY_PALETTE, STICK_RADIUS, covalent_radius, element_color, element_srgb,
+    srgb_hex_to_linear, vdw_radius,
 };

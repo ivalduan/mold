@@ -6,8 +6,8 @@
 //!    occlusion maps, a few directions per frame ([`crate::shadow`]).
 //! 2. **Key shadow** (only with [`Lighting::Full`](crate::Lighting::Full),
 //!    when the view changed): depth-only from the key light.
-//! 3. **Geometry**: the impostors into a G-buffer: view-space normal, albedo,
-//!    atom id (kept for picking), depth.
+//! 3. **Geometry**: the impostors and cartoons into a G-buffer: view-space
+//!    normal, albedo, atom id (kept for picking), depth.
 //! 4. **Lighting**: full screen. Occlusion, key and fill light, tone mapping,
 //!    silhouettes, depth cueing, then blended into an accumulation buffer.
 //! 5. **Present**: the accumulation buffer into the caller's colour target.
@@ -49,6 +49,20 @@ const KEY_MAP_SIZE: u32 = 2048;
 const KEY_DIR: Vec3 = Vec3::new(-0.45, 0.6, 0.66);
 /// Towards the fill light, in view space: lower right.
 const FILL_DIR: Vec3 = Vec3::new(0.5, -0.3, 0.8);
+/// Vertices per cartoon segment: `STEPS × RING × 6` for the body plus two
+/// fans of `RING` triangles for the caps (`cartoon.wgsl`).
+const CARTOON_VERTICES: u32 = 8 * 12 * 6 + 2 * 12 * 3;
+
+/// Pushes the cartoon's shadow-map depth away from the light (reversed Z:
+/// negative), more where a face is at a grazing angle to it, against acne
+/// on the flat ribbon faces. The impostors write their own depth, which
+/// hardware bias does not touch.
+const CARTOON_SHADOW_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
+    constant: -2,
+    slope_scale: -2.0,
+    clamp: 0.0,
+};
+
 /// Atom-directions the sky bake may draw per frame: a small scene bakes all
 /// its directions in one frame, a million atoms a few per frame.
 const BAKE_ATOMS_PER_FRAME: u32 = 6_000_000;
@@ -91,7 +105,12 @@ struct ShadingUniform {
     background: [f32; 4],
     fog_outline: [f32; 4],
     viewport: [f32; 4],
+    jitter: [f32; 4],
 }
+
+/// How far an occlusion lookup moves across its direction on accumulation
+/// samples after the first, Å: the penumbra of each baked direction.
+const OCCLUSION_PENUMBRA: f32 = 0.9;
 
 /// Everything about one frame that is not the scene or the targets. What is
 /// drawn, and in which representation, is the scene's
@@ -140,8 +159,10 @@ pub struct Renderer {
     occlusion: OcclusionQuality,
     spheres: wgpu::RenderPipeline,
     sticks: wgpu::RenderPipeline,
+    cartoon: wgpu::RenderPipeline,
     sphere_depth: wgpu::RenderPipeline,
     stick_depth: wgpu::RenderPipeline,
+    cartoon_depth: wgpu::RenderPipeline,
     light: wgpu::RenderPipeline,
     present: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
@@ -249,6 +270,10 @@ impl Renderer {
         let impostor = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("impostor"),
             source: wgpu::ShaderSource::Wgsl(include_str!("impostor.wgsl").into()),
+        });
+        let cartoon_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cartoon"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("cartoon.wgsl").into()),
         });
         let shading_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shading"),
@@ -384,6 +409,48 @@ impl Renderer {
             Some(ID_FORMAT.into()),
         ];
 
+        // Triangles with rasterised depth (early-Z), no culling: the cartoon
+        // is closed and its normals point out, whatever the winding.
+        let cartoon_pipeline =
+            |label: &str,
+             depth: wgpu::TextureFormat,
+             targets: Option<&[Option<wgpu::ColorTargetState>]>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&impostor_layout),
+                    vertex: wgpu::VertexState {
+                        module: &cartoon_module,
+                        entry_point: Some("cartoon_vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: depth,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Greater),
+                        stencil: Default::default(),
+                        bias: if targets.is_none() {
+                            CARTOON_SHADOW_BIAS
+                        } else {
+                            Default::default()
+                        },
+                    }),
+                    multisample: Default::default(),
+                    fragment: targets.map(|targets| wgpu::FragmentState {
+                        module: &cartoon_module,
+                        entry_point: Some("cartoon_fs"),
+                        compilation_options: Default::default(),
+                        targets,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+
         let fullscreen_pipeline = |label: &str,
                                    module: &wgpu::ShaderModule,
                                    layout: &wgpu::BindGroupLayout,
@@ -447,6 +514,8 @@ impl Renderer {
             occlusion: occlusion.clamped(),
             spheres: impostor_pipeline("spheres", "sphere_vs", "sphere_fs", DEPTH_FORMAT, &gbuffer),
             sticks: impostor_pipeline("sticks", "stick_vs", "stick_fs", DEPTH_FORMAT, &gbuffer),
+            cartoon: cartoon_pipeline("cartoon", DEPTH_FORMAT, Some(&gbuffer)),
+            cartoon_depth: cartoon_pipeline("cartoon shadows", SHADOW_FORMAT, None),
             sphere_depth: impostor_pipeline(
                 "sphere shadows",
                 "sphere_vs",
@@ -519,18 +588,32 @@ impl Renderer {
         );
     }
 
-    /// Draws every layer's runs with one pipeline pair and the globals of
-    /// `slot`.
+    /// Draws every layer's runs with one set of pipelines (spheres, sticks,
+    /// cartoon) and the globals of `slot`.
     fn draw_layers(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         layers: &[LayerRuns<'_>],
         slot: u32,
-        (spheres, sticks): (&wgpu::RenderPipeline, &wgpu::RenderPipeline),
+        (spheres, sticks, cartoon): (
+            &wgpu::RenderPipeline,
+            &wgpu::RenderPipeline,
+            &wgpu::RenderPipeline,
+        ),
     ) {
         pass.set_bind_group(0, &self.globals_group, &[slot * SLOT as u32]);
         for layer in layers.iter().filter(|l| !l.runs.is_empty()) {
             pass.set_bind_group(1, &layer.layer.bind_group, &[]);
+            let representation = layer.layer.representation();
+            if representation.draws_cartoon() {
+                pass.set_pipeline(cartoon);
+                for run in &layer.runs {
+                    if !run.trace.is_empty() {
+                        pass.draw(0..CARTOON_VERTICES, run.trace.clone());
+                    }
+                }
+                continue;
+            }
             pass.set_pipeline(spheres);
             for run in &layer.runs {
                 if !run.atoms.is_empty() {
@@ -575,7 +658,7 @@ impl Renderer {
             &mut pass,
             layers,
             slot,
-            (&self.sphere_depth, &self.stick_depth),
+            (&self.sphere_depth, &self.stick_depth, &self.cartoon_depth),
         );
     }
 
@@ -763,7 +846,7 @@ impl Renderer {
                 &mut pass,
                 &scene.layer_runs(),
                 SLOT_VIEW,
-                (&self.spheres, &self.sticks),
+                (&self.spheres, &self.sticks, &self.cartoon),
             );
         }
 
@@ -817,6 +900,12 @@ impl Renderer {
                 height,
                 weight,
                 f32::from(u8::from(camera.orthographic)),
+            ],
+            jitter: [
+                if max_samples > 1 { sample as f32 } else { 0.0 },
+                OCCLUSION_PENUMBRA,
+                0.0,
+                0.0,
             ],
         };
         queue.write_buffer(&self.shading, 0, bytemuck::bytes_of(&shading));

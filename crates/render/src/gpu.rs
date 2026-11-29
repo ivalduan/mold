@@ -145,11 +145,32 @@ impl Gpu {
     /// An instance on `backends` and a device on its high-performance
     /// adapter. DX12 shaders go through DXC when [`find_dxc`] finds one; if
     /// that DXC gives no adapter (it fails to load), wgpu's default compiler
-    /// is used instead.
+    /// is used instead. When DX12 is one of several backends, the others are
+    /// tried first, so a headless device is the same backend on every run
+    /// (Vulkan on Windows).
     pub fn create(
         backends: wgpu::Backends,
         label: &str,
     ) -> Result<(wgpu::Instance, Self), GpuError> {
+        // The Vulkan loader fails now and then ("drivers/libraries could not
+        // be loaded") when threads create instances at once, as parallel
+        // tests do: one device is created at a time per process.
+        static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one_at_a_time = CREATING.lock().unwrap_or_else(|e| e.into_inner());
+        Self::create_unlocked(backends, label)
+    }
+
+    fn create_unlocked(
+        backends: wgpu::Backends,
+        label: &str,
+    ) -> Result<(wgpu::Instance, Self), GpuError> {
+        let others = backends - wgpu::Backends::DX12;
+        if backends.contains(wgpu::Backends::DX12) && !others.is_empty() {
+            if let Ok(found) = Self::create_unlocked(others, label) {
+                return Ok(found);
+            }
+            return Self::create_unlocked(wgpu::Backends::DX12, label);
+        }
         if backends.contains(wgpu::Backends::DX12)
             && let Some(dxc) = find_dxc()
         {

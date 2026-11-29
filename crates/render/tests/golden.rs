@@ -100,16 +100,16 @@ const LOOK_GOLDEN: [(&str, DHash, f32); 3] = [
 ];
 
 /// The complex preset ([`preset::complex`]) under `Look::simple()`: the
-/// silhouette of the sticks golden; the amber ligand carbons are what
-/// `amber_pixels` checks.
+/// polymer as a cartoon, pocket side chains, the ligand (its amber carbons
+/// are what `amber_pixels` checks).
 const COMPLEX_GOLDEN: (DHash, f32) = (
     DHash([
-        0x0000000000000020,
-        0x0030023802580138,
-        0x013801b802580298,
-        0x02b0000000000000,
+        0x0000000000000000,
+        0x0030025800d803b8,
+        0x027803a802580210,
+        0x06a0000000000000,
     ]),
-    7.45,
+    9.02,
 );
 
 fn look(name: &str) -> Look {
@@ -338,8 +338,8 @@ fn amber_pixels(image: &Image) -> usize {
         .count()
 }
 
-/// The complex preset: polymer sticks with carbons by chain, the ligand in
-/// ball & stick with amber carbons. Checked against its golden, and the
+/// The complex preset: polymer cartoon and pocket side chains coloured by
+/// chain, the ligand in ball & stick with amber carbons. Checked against its golden, and the
 /// ligand's carbons are on screen in their own colour (none in the
 /// element-coloured picture).
 #[test]

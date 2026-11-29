@@ -2,7 +2,7 @@
 
 use mold_mol::Element;
 
-/// How the scene is drawn. One for the whole scene in this version.
+/// How a layer's atoms are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Representation {
     /// Van der Waals spheres, no bonds.
@@ -12,13 +12,22 @@ pub enum Representation {
     BallAndStick,
     /// Sticks only, with round joints of the stick radius at the atoms.
     Sticks,
+    /// Polymer backbone as a ribbon through the CA atoms: helices as flat
+    /// ribbons, strands as arrows, the rest as a tube. Draws nothing for
+    /// residues without a CA (ligands, water).
+    Cartoon,
 }
 
 /// Radius of a stick (and of the joints in [`Representation::Sticks`]), Å.
 pub const STICK_RADIUS: f32 = 0.15;
 
 impl Representation {
-    pub const ALL: [Representation; 3] = [Self::SpaceFilling, Self::BallAndStick, Self::Sticks];
+    pub const ALL: [Representation; 4] = [
+        Self::SpaceFilling,
+        Self::BallAndStick,
+        Self::Sticks,
+        Self::Cartoon,
+    ];
 
     /// The radii the shaders use: an atom's sphere radius is
     /// `max(vdw * sphere_scale, sphere_min)`; sticks are drawn when
@@ -40,6 +49,11 @@ impl Representation {
                 sphere_min: STICK_RADIUS,
                 stick_radius: STICK_RADIUS,
             },
+            Self::Cartoon => Radii {
+                sphere_scale: 0.0,
+                sphere_min: 0.0,
+                stick_radius: 0.0,
+            },
         }
     }
 
@@ -49,8 +63,16 @@ impl Representation {
         (vdw_radius(element) * radii.sphere_scale).max(radii.sphere_min)
     }
 
+    pub fn draws_spheres(self) -> bool {
+        self != Self::Cartoon
+    }
+
     pub fn draws_sticks(self) -> bool {
         self.radii().stick_radius > 0.0
+    }
+
+    pub fn draws_cartoon(self) -> bool {
+        self == Self::Cartoon
     }
 
     pub fn label(self) -> &'static str {
@@ -58,6 +80,7 @@ impl Representation {
             Self::SpaceFilling => "Spheres",
             Self::BallAndStick => "Ball & stick",
             Self::Sticks => "Sticks",
+            Self::Cartoon => "Cartoon",
         }
     }
 }
@@ -185,6 +208,9 @@ pub const CHAIN_PALETTE: [u32; 8] = [
     0xc9a18f, // clay
     0x9fb0bf, // slate
 ];
+
+/// Secondary structure (sRGB): helix, strand, coil.
+pub const SECONDARY_PALETTE: [u32; 3] = [0xd9607a, 0xf0c050, 0xd5d8dc];
 
 /// AlphaFold's pLDDT bands (sRGB): very high (> 90), confident (70–90), low
 /// (50–70), very low (< 50).

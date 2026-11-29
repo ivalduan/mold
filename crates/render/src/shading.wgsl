@@ -33,6 +33,8 @@ struct Shading {
     fog_outline: vec4<f32>,
     // x, y: size; z: blend weight of this sample; w: 1 if orthographic.
     viewport: vec4<f32>,
+    // x: accumulation sample (0: no jitter), y: occlusion penumbra radius (Å).
+    jitter: vec4<f32>,
 };
 
 struct Sky {
@@ -89,17 +91,49 @@ fn shadow_uv(clip: vec4<f32>) -> vec2<f32> {
 }
 
 // Cosine-weighted fraction of the sky that reaches `p`.
-fn occlusion(p: vec3<f32>, n: vec3<f32>) -> f32 {
+// A hash of three integers to [0, 1)² (PCG).
+fn random2(a: u32, b: u32, c: u32) -> vec2<f32> {
+    var x = a * 747796405u + b * 2891336453u + c * 277803737u + 1u;
+    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+    x = (x >> 22u) ^ x;
+    var y = x * 747796405u + 2891336453u;
+    y = ((y >> ((y >> 28u) + 4u)) ^ y) * 277803737u;
+    y = (y >> 22u) ^ y;
+    return vec2<f32>(f32(x >> 8u), f32(y >> 8u)) / 16777216.0;
+}
+
+// The fraction of the sky `p` (world space, normal `n`) sees. Each baked
+// direction stands for a cone of the sky, so after the first accumulation
+// sample every lookup moves by a random offset across its direction (up to
+// the penumbra radius, different per pixel, direction and sample): the
+// accumulated picture has soft shadow edges instead of 64 hard ones, which
+// flat surfaces (cartoon ribbons) would show as blotches.
+fn occlusion(p: vec3<f32>, n: vec3<f32>, px: vec2<i32>) -> f32 {
     let count = u32(shading.occlusion.x);
     let q = p + n * shading.occlusion.y;
+    let sample = u32(shading.jitter.x);
+    let radius = shading.jitter.y;
     var lit = 0.0;
     var total = 0.0;
     for (var i = 0u; i < count; i++) {
-        let w = dot(n, sky.dirs[i].xyz);
+        let dir = sky.dirs[i].xyz;
+        let w = dot(n, dir);
         if (w <= 0.0) {
             continue;
         }
-        let clip = sky.matrices[i] * vec4<f32>(q, 1.0);
+        var at = q;
+        if (sample > 0u) {
+            let r = random2(u32(px.x) + (u32(px.y) << 16u), sample, i);
+            let disk = sqrt(r.x) * radius * vec2<f32>(cos(r.y * 6.2831853), sin(r.y * 6.2831853));
+            var u = cross(dir, vec3<f32>(0.0, 1.0, 0.0));
+            if (length(u) < 1e-3) {
+                u = cross(dir, vec3<f32>(1.0, 0.0, 0.0));
+            }
+            u = normalize(u);
+            let v = cross(dir, u);
+            at = q + u * disk.x + v * disk.y;
+        }
+        let clip = sky.matrices[i] * vec4<f32>(at, 1.0);
         let s = textureSampleCompareLevel(
             sky_maps, shadow_sampler, shadow_uv(clip), i, clip.z + shading.occlusion.z,
         );
@@ -153,7 +187,7 @@ fn shade(px: vec2<i32>, position: vec3<f32>) -> vec3<f32> {
 
     var ao = 1.0;
     if (shading.occlusion.x > 0.0) {
-        ao = pow(occlusion(world, world_n), shading.terms.w);
+        ao = pow(occlusion(world, world_n, px), shading.terms.w);
     }
     var v = vec3<f32>(0.0, 0.0, 1.0);
     if (shading.viewport.w < 0.5) {

@@ -6,9 +6,10 @@ mod common;
 use glam::Vec3;
 use mold_mol::{Arena, PoseId};
 use mold_render::ray::{cast_sticks, ray_sphere};
+use mold_render::secondary::{self, SecondaryStructure};
 use mold_render::{
-    AtomClass, FrameParams, Gpu, OFFSCREEN_FORMAT, OffscreenTarget, OrbitCamera, Pick, Renderer,
-    Representation, Scene, classify, guess_bonds, pick, preset,
+    AtomClass, AtomSet, ColorScheme, FrameParams, Gpu, Layer, OFFSCREEN_FORMAT, OffscreenTarget,
+    OrbitCamera, Pick, Renderer, Representation, Scene, Style, classify, guess_bonds, pick, preset,
 };
 
 const WIDTH: u32 = 480;
@@ -396,4 +397,127 @@ fn a_shared_receptor_is_drawn_once_and_ligands_pick_their_pose() {
         }
     }
     assert!(receptor_pixels > 300, "{receptor_pixels} receptor pixels");
+}
+
+/// Cartoon: every pixel it draws picks a CA atom; at the projected CA of a
+/// helix residue the pick is that residue or a near neighbour in sequence
+/// (the ribbon passes through the CAs, and each half of a segment carries
+/// its nearer residue). Moving the atoms moves the ribbon with them: it is
+/// generated on the GPU from the coordinates, not stored.
+#[test]
+fn cartoon_picks_its_residues_and_follows_moved_atoms() {
+    let Some(gpu) = common::gpu_or_skip("cartoon_picks_its_residues_and_follows_moved_atoms")
+    else {
+        return;
+    };
+    let mut setup = Setup::new(gpu);
+    let arena = common::reference_arena();
+    let layers = [Layer::new(
+        AtomSet::Polymer,
+        Style::uniform(Representation::Cartoon, ColorScheme::SecondaryStructure),
+    )];
+    let mut scene =
+        Scene::with_layers(&setup.gpu.device, &setup.renderer, &arena, &layers).expect("scene");
+    // Parallel projection: a translation moves every pixel by the same amount.
+    let mut camera = OrbitCamera {
+        orthographic: true,
+        ..OrbitCamera::default()
+    };
+    camera.fit(
+        scene.visible_bounds().unwrap(),
+        WIDTH as f32 / HEIGHT as f32,
+    );
+    let params = FrameParams::new(camera);
+    setup.render(&mut scene, &params);
+
+    let names = arena.atom_names();
+    let before = pick_grid(&setup, &scene, 4);
+    let hits = before.iter().filter(|(_, hit)| hit.is_some()).count();
+    for &(pixel, hit) in &before {
+        if let Some(hit) = hit {
+            assert_eq!(
+                names[hit.atom as usize].as_str(),
+                "CA",
+                "cartoon pixel {pixel:?} picks a non-CA atom"
+            );
+        }
+    }
+    assert!(hits > 400, "only {hits} cartoon pixels");
+
+    let states = secondary::assign(&arena);
+    let residue_of = arena.residue_indices();
+    let (mut checked, mut near) = (0, 0);
+    for (r, residue) in arena.residues().iter().enumerate() {
+        if states[r] != SecondaryStructure::Helix {
+            continue;
+        }
+        let Some(ca) = residue.atoms.clone().find(|&a| names[a].as_str() == "CA") else {
+            continue;
+        };
+        let Some(p) = camera.project(
+            Vec3::from(arena.positions()[ca]),
+            WIDTH as f32,
+            HEIGHT as f32,
+        ) else {
+            continue;
+        };
+        if let Some(hit) = setup.pick(&scene, p.x, p.y) {
+            checked += 1;
+            let picked = residue_of[hit.atom as usize] as i64;
+            if (picked - r as i64).abs() <= 2 {
+                near += 1;
+            }
+        }
+    }
+    eprintln!("helix CAs: {near} of {checked} pick their own residue or a neighbour");
+    // The rest are behind other parts of the protein.
+    assert!(checked > 40, "{checked}");
+    assert!(near * 10 >= checked * 7, "{near} of {checked}");
+
+    // Move every atom 6 Å along x: the picture moves by the projected shift.
+    let mut moved = arena.clone();
+    for p in moved.positions_mut() {
+        p[0] += 6.0;
+    }
+    scene.update_positions(&setup.gpu.queue, &moved);
+    setup.render(&mut scene, &params);
+    let origin = camera
+        .project(Vec3::ZERO, WIDTH as f32, HEIGHT as f32)
+        .unwrap();
+    let shifted = camera
+        .project(Vec3::new(6.0, 0.0, 0.0), WIDTH as f32, HEIGHT as f32)
+        .unwrap();
+    let shift = shifted - origin;
+    assert!(shift.length() > 5.0, "{shift}");
+    let (mut compared, mut same) = (0, 0);
+    for &((x, y), hit) in &before {
+        let Some(hit) = hit else { continue };
+        let (sx, sy) = (x as f32 + 0.5 + shift.x, y as f32 + 0.5 + shift.y);
+        if sx < 0.0 || sy < 0.0 || sx >= WIDTH as f32 || sy >= HEIGHT as f32 {
+            continue;
+        }
+        compared += 1;
+        if setup.pick(&scene, sx, sy).map(|p| p.atom) == Some(hit.atom) {
+            same += 1;
+        }
+    }
+    // Where the ribbon was, it mostly is no longer.
+    let stayed = before
+        .iter()
+        .filter(|((x, y), hit)| {
+            hit.is_some_and(|h| {
+                setup
+                    .pick(&scene, *x as f32 + 0.5, *y as f32 + 0.5)
+                    .map(|p| p.atom)
+                    == Some(h.atom)
+            })
+        })
+        .count();
+    eprintln!(
+        "after the move: {same} of {compared} shifted pixels show the same residue,          {stayed} of {hits} unshifted ones"
+    );
+    assert!(compared > 300, "{compared}");
+    // Edges of thin tubes round either way under a sub-pixel shift.
+    assert!(same * 10 >= compared * 8, "{same} of {compared}");
+    assert!(stayed * 5 < hits, "{stayed} of {hits} pixels did not move");
 }
