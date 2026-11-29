@@ -10,6 +10,11 @@
 //! per-pose visibility. That is how 500 superimposed poses stay inside the
 //! frame budget ([`preset::shared_receptor`]).
 //!
+//! A [`Representation::Cartoon`] layer draws the backbone of its polymer
+//! residues as a ribbon through their CA atoms, shaped by their secondary
+//! structure ([`crate::secondary`]): one small record per residue (CA, O, C,
+//! state, fragment ends), and the ribbon is built on the GPU from them.
+//!
 //! Bonds come from `mold-mol` (SDF bond blocks, with their orders); a pose
 //! that has none (PDB, mmCIF) gets distance-guessed single bonds
 //! ([`crate::guess_bonds_in`]). Double, triple and aromatic bonds are drawn
@@ -21,12 +26,15 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use glam::Vec3;
 use mold_mol::{Arena, Bond, BondOrder, Element, PoseId};
 
 use crate::bonds::guess_bonds_in;
 use crate::camera::BoundingSphere;
+use crate::secondary::{SecondaryStructure, assign};
 use crate::style::{
-    B_FACTOR_RAMP, CHAIN_PALETTE, LIGAND_CARBON, PLDDT_PALETTE, Representation, element_srgb,
+    B_FACTOR_RAMP, CHAIN_PALETTE, LIGAND_CARBON, PLDDT_PALETTE, Representation, SECONDARY_PALETTE,
+    element_srgb,
 };
 
 /// What kind of molecule an atom belongs to (by its residue).
@@ -91,6 +99,11 @@ pub enum AtomSet {
     Pocket {
         radius: f32,
     },
+    /// The same residues without their backbone `N`, `C` and `O` (CA kept,
+    /// so the side chains meet a cartoon): pocket side chains over a ribbon.
+    PocketSideChains {
+        radius: f32,
+    },
     /// Explicit global atom indices (any order; duplicates are ignored).
     Atoms(Arc<[u32]>),
 }
@@ -121,6 +134,9 @@ pub enum ColorScheme {
     /// The B-factor column read as pLDDT (AlphaFold, Boltz, Chai write it
     /// there), in AlphaFold's four confidence bands.
     Plddt,
+    /// By the residue's secondary structure: helix, strand, coil
+    /// ([`crate::style::SECONDARY_PALETTE`]).
+    SecondaryStructure,
 }
 
 /// How a layer's atoms look.
@@ -197,13 +213,23 @@ pub mod preset {
         vec![Layer::new(AtomSet::All, Style::element(representation))]
     }
 
-    /// A protein–ligand complex: polymer in sticks with carbons by chain,
-    /// ligands in ball & stick with amber carbons, ions as spheres, water
-    /// hidden. (Cartoon replaces the polymer sticks when it lands.)
+    /// Pocket side chains in the presets: residues with an atom this close
+    /// to a ligand, Å.
+    pub const POCKET_RADIUS: f32 = 5.0;
+
+    /// A protein–ligand complex: polymer as a cartoon coloured by chain, the
+    /// side chains of the pocket in sticks (carbons by chain), ligands in
+    /// ball & stick with amber carbons, ions as spheres, water hidden.
     pub fn complex() -> Vec<Layer> {
         vec![
             Layer::new(
                 AtomSet::Polymer,
+                Style::uniform(Representation::Cartoon, ColorScheme::Chain),
+            ),
+            Layer::new(
+                AtomSet::PocketSideChains {
+                    radius: POCKET_RADIUS,
+                },
                 Style::carbons(Representation::Sticks, ColorScheme::Chain),
             ),
             Layer::new(
@@ -217,15 +243,42 @@ pub mod preset {
         ]
     }
 
-    /// Many poses over one receptor: the polymer and ions of `receptor`
-    /// drawn once, and the ligands of every shown pose. Works for a receptor
-    /// pose plus ligand-only poses (docking) and for full complexes
-    /// superimposed in one frame (co-folding); in the second case the other
-    /// poses' receptors are not drawn at all.
+    /// The fold: polymer as a cartoon coloured by secondary structure,
+    /// ligands in ball & stick with amber carbons, ions as spheres.
+    pub fn cartoon() -> Vec<Layer> {
+        vec![
+            Layer::new(
+                AtomSet::Polymer,
+                Style::uniform(Representation::Cartoon, ColorScheme::SecondaryStructure),
+            ),
+            Layer::new(
+                AtomSet::Ligand,
+                Style::carbons(
+                    Representation::BallAndStick,
+                    ColorScheme::Uniform(LIGAND_CARBON),
+                ),
+            ),
+            Layer::new(AtomSet::Ions, Style::element(Representation::SpaceFilling)),
+        ]
+    }
+
+    /// Many poses over one receptor: the cartoon, pocket side chains and
+    /// ions of `receptor` drawn once, and the ligands of every shown pose
+    /// (the pocket is around all of them). Works for a receptor pose plus
+    /// ligand-only poses (docking) and for full complexes superimposed in
+    /// one frame (co-folding); in the second case the other poses'
+    /// receptors are not drawn at all.
     pub fn shared_receptor(receptor: PoseId) -> Vec<Layer> {
         vec![
             Layer::new(
                 AtomSet::Polymer,
+                Style::uniform(Representation::Cartoon, ColorScheme::Chain),
+            )
+            .only(receptor),
+            Layer::new(
+                AtomSet::PocketSideChains {
+                    radius: POCKET_RADIUS,
+                },
                 Style::carbons(Representation::Sticks, ColorScheme::Chain),
             )
             .only(receptor),
@@ -238,6 +291,26 @@ pub mod preset {
                 ),
             ),
         ]
+    }
+}
+
+/// What every layer is built from: bonds, atom classes and secondary
+/// structure of the whole arena, taken once per scene.
+#[derive(Debug, Default)]
+pub(crate) struct Context {
+    pub topology: Topology,
+    pub classes: Vec<AtomClass>,
+    /// Per residue.
+    pub secondary: Vec<SecondaryStructure>,
+}
+
+impl Context {
+    pub fn new(arena: &Arena) -> Self {
+        Self {
+            topology: Topology::from_arena(arena),
+            classes: classify(arena),
+            secondary: assign(arena),
+        }
     }
 }
 
@@ -412,19 +485,37 @@ pub(crate) struct LayerData {
     /// `[a, b, reference, kind]`: `a`, `b` index `atoms` (layer-local), the
     /// reference is a global atom index or [`NO_ATOM`].
     pub sticks: Vec<[u32; 4]>,
-    /// Per pose of the arena: its run of `atoms` and of `sticks` (empty for
-    /// poses out of scope).
+    /// Cartoon layers: per residue with a CA, `[ca, o, c, flags]` (global
+    /// atoms, `o`/`c` may be [`NO_ATOM`]); see [`trace_flags`].
+    pub trace: Vec<[u32; 4]>,
+    /// Per trace record: sRGB RGBA8 of its CA.
+    pub trace_colors: Vec<u32>,
+    /// Per pose of the arena: its run of `atoms`, `sticks` and `trace` (empty
+    /// for poses out of scope).
     pub pose_atoms: Vec<Range<u32>>,
     pub pose_sticks: Vec<Range<u32>>,
+    pub pose_trace: Vec<Range<u32>>,
 }
 
+/// The flag bits of a cartoon trace record, read by `cartoon.wgsl`.
+pub(crate) mod trace_flags {
+    /// Bits 0–1: [`SecondaryStructure`](crate::secondary::SecondaryStructure).
+    pub const STATE: u32 = 0b11;
+    /// The first residue of an unbroken stretch.
+    pub const FIRST: u32 = 1 << 2;
+    /// The last residue of an unbroken stretch.
+    pub const LAST: u32 = 1 << 3;
+    /// Its C→O guide is reversed, so the ribbon does not twist.
+    pub const FLIP: u32 = 1 << 4;
+}
+
+/// Longest CA–CA distance between consecutive residues of one stretch, Å
+/// (3.8 trans, 2.9 cis).
+const CA_LINK: f32 = 4.3;
+
 impl LayerData {
-    pub fn build(
-        arena: &Arena,
-        topology: &Topology,
-        classes: &[AtomClass],
-        layer: &Layer,
-    ) -> LayerData {
+    pub fn build(arena: &Arena, context: &Context, layer: &Layer) -> LayerData {
+        let (topology, classes) = (&context.topology, &context.classes[..]);
         let poses: Vec<usize> = match layer.poses {
             PoseScope::Each => (0..arena.pose_count()).collect(),
             PoseScope::Only(id) => {
@@ -440,6 +531,7 @@ impl LayerData {
         let mut data = LayerData {
             pose_atoms: vec![0..0; arena.pose_count()],
             pose_sticks: vec![0..0; arena.pose_count()],
+            pose_trace: vec![0..0; arena.pose_count()],
             ..Default::default()
         };
         let mut local: HashMap<u32, u32> = HashMap::new();
@@ -452,7 +544,7 @@ impl LayerData {
                 if member(atom) {
                     local.insert(atom as u32, data.atoms.len() as u32);
                     data.atoms.push(atom as u32);
-                    let srgb = atom_srgb(&layer.style, arena, atom, p, chain_base);
+                    let srgb = atom_srgb(&layer.style, arena, context, atom, p, chain_base);
                     data.colors.push(pack(srgb));
                 }
             }
@@ -468,8 +560,19 @@ impl LayerData {
                 }
             }
             data.pose_sticks[p] = stick_start..data.sticks.len() as u32;
+
+            let trace_start = data.trace.len() as u32;
+            if layer.style.representation.draws_cartoon() {
+                for (record, ca) in trace(arena, context, p, |a| local.contains_key(&(a as u32))) {
+                    data.trace.push(record);
+                    let srgb = atom_srgb(&layer.style, arena, context, ca, p, chain_base);
+                    data.trace_colors.push(pack(srgb));
+                }
+            }
+            data.pose_trace[p] = trace_start..data.trace.len() as u32;
             local.clear();
         }
+        orient_trace(&mut data.trace, arena.positions());
         data
     }
 
@@ -489,6 +592,82 @@ impl LayerData {
                 BoundingSphere::from_points(&points, 0.0)
             })
             .collect()
+    }
+}
+
+/// The cartoon records of pose `pose`: its polymer residues whose CA is
+/// drawn, in order, cut into stretches where the chain changes, a residue
+/// is skipped or consecutive CAs are too far apart. Returns each record
+/// and its CA.
+fn trace(
+    arena: &Arena,
+    context: &Context,
+    pose: usize,
+    drawn: impl Fn(usize) -> bool,
+) -> Vec<([u32; 4], usize)> {
+    use trace_flags::*;
+    let names = arena.atom_names();
+    let positions = arena.positions();
+    let mut out: Vec<([u32; 4], usize)> = Vec::new();
+    let mut previous: Option<(usize, u32, usize)> = None; // residue, chain, CA
+    for r in arena.poses()[pose].residues.clone() {
+        let residue = &arena.residues()[r];
+        let find = |name: &str| residue.atoms.clone().find(|&a| names[a].as_str() == name);
+        let Some(ca) = find("CA").filter(|&a| context.classes[a] == AtomClass::Polymer && drawn(a))
+        else {
+            previous = None;
+            continue;
+        };
+        let linked = previous.is_some_and(|(pr, chain, pca)| {
+            pr + 1 == r
+                && chain == residue.chain
+                && Vec3::from(positions[pca]).distance(Vec3::from(positions[ca])) < CA_LINK
+        });
+        if !linked && let Some(last) = out.last_mut() {
+            last.0[3] |= LAST;
+        }
+        let o = find("O").map_or(NO_ATOM, |a| a as u32);
+        let c = find("C").map_or(NO_ATOM, |a| a as u32);
+        let mut flags = context.secondary[r] as u32 & STATE;
+        if !linked {
+            flags |= FIRST;
+        }
+        out.push(([ca as u32, o, c, flags], ca));
+        previous = Some((r, residue.chain, ca));
+    }
+    if let Some(last) = out.last_mut() {
+        last.0[3] |= LAST;
+    }
+    out
+}
+
+/// Sets each record's [`trace_flags::FLIP`] so that its C→O guide points
+/// the same way as the previous residue's (as flipped): peptide planes
+/// alternate along a strand, and an unflipped ribbon would twist half a
+/// turn per residue. Call again after the coordinates change.
+pub(crate) fn orient_trace(trace: &mut [[u32; 4]], positions: &[[f32; 3]]) {
+    use trace_flags::*;
+    let guide = |record: &[u32; 4]| {
+        let [_, o, c, _] = *record;
+        if o == NO_ATOM || c == NO_ATOM {
+            return Vec3::ZERO;
+        }
+        Vec3::from(positions[o as usize]) - Vec3::from(positions[c as usize])
+    };
+    let mut previous = Vec3::ZERO;
+    for record in trace.iter_mut() {
+        record[3] &= !FLIP;
+        if record[3] & FIRST != 0 {
+            previous = Vec3::ZERO;
+        }
+        let mut g = guide(record);
+        if g.dot(previous) < 0.0 {
+            record[3] |= FLIP;
+            g = -g;
+        }
+        if g != Vec3::ZERO {
+            previous = g;
+        }
     }
 }
 
@@ -546,6 +725,13 @@ fn membership<'a>(
         AtomSet::Pocket { radius } => {
             let pocket = pocket_atoms(arena, classes, *radius, poses);
             Box::new(move |atom| pocket.contains(&(atom as u32)))
+        }
+        AtomSet::PocketSideChains { radius } => {
+            let pocket = pocket_atoms(arena, classes, *radius, poses);
+            let names = arena.atom_names();
+            Box::new(move |atom| {
+                pocket.contains(&(atom as u32)) && !matches!(names[atom].as_str(), "N" | "C" | "O")
+            })
         }
     }
 }
@@ -627,7 +813,14 @@ fn pack(srgb: u32) -> u32 {
 }
 
 /// The colour of one atom in a style, sRGB `0xRRGGBB`.
-fn atom_srgb(style: &Style, arena: &Arena, atom: usize, pose: usize, chain_base: u32) -> u32 {
+fn atom_srgb(
+    style: &Style,
+    arena: &Arena,
+    context: &Context,
+    atom: usize,
+    pose: usize,
+    chain_base: u32,
+) -> u32 {
     let element = arena.elements()[atom];
     if style.heteroatoms_by_element && element != Element::C {
         return element_srgb(element);
@@ -653,6 +846,15 @@ fn atom_srgb(style: &Style, arena: &Arena, atom: usize, pose: usize, chain_base:
                 p if p > 50.0 => PLDDT_PALETTE[2],
                 _ => PLDDT_PALETTE[3],
             }
+        }
+        ColorScheme::SecondaryStructure => {
+            let residue = arena.residue_indices()[atom] as usize;
+            let state = context.secondary.get(residue).copied().unwrap_or_default();
+            SECONDARY_PALETTE[match state {
+                SecondaryStructure::Helix => 0,
+                SecondaryStructure::Strand => 1,
+                SecondaryStructure::Coil => 2,
+            }]
         }
     }
 }
@@ -698,6 +900,10 @@ mod tests {
     use super::*;
     use mold_mol::{AtomName, AtomRecord};
     use std::path::Path;
+
+    fn build(arena: &Arena, layer: &Layer) -> LayerData {
+        LayerData::build(arena, &Context::new(arena), layer)
+    }
 
     fn fixture(relative: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -768,7 +974,7 @@ mod tests {
             AtomSet::Pocket { radius: 4.5 },
             Style::element(Representation::Sticks),
         );
-        let data = LayerData::build(&arena, &Topology::from_arena(&arena), &classes, &layer);
+        let data = build(&arena, &layer);
         let residues: HashSet<(String, i32)> = data
             .atoms
             .iter()
@@ -849,7 +1055,7 @@ mod tests {
             let topology = Topology::from_arena(&arena);
             assert_eq!(topology.guessed_poses, 0);
             let layer = Layer::new(AtomSet::All, Style::element(Representation::Sticks));
-            let data = LayerData::build(&arena, &topology, &classify(&arena), &layer);
+            let data = build(&arena, &layer);
             assert_eq!(
                 data.sticks.len() as u32,
                 6 + extra_per_bond * bonds_with_extra,
@@ -878,19 +1084,13 @@ mod tests {
     #[test]
     fn single_bonds_only_draw_one_stick_and_spheres_none() {
         let arena = benzene(BondOrder::Single);
-        let topology = Topology::from_arena(&arena);
-        let classes = classify(&arena);
-        let sticks = LayerData::build(
+        let sticks = build(
             &arena,
-            &topology,
-            &classes,
             &Layer::new(AtomSet::All, Style::element(Representation::BallAndStick)),
         );
         assert_eq!(sticks.sticks.len(), 6);
-        let spheres = LayerData::build(
+        let spheres = build(
             &arena,
-            &topology,
-            &classes,
             &Layer::new(AtomSet::All, Style::element(Representation::SpaceFilling)),
         );
         assert!(spheres.sticks.is_empty());
@@ -902,12 +1102,8 @@ mod tests {
         let mut arena = reference();
         mold_mol::sdf::read_sdf_file(&mut arena, fixture("egfr/reference_ligand.sdf"))
             .expect("reference_ligand.sdf reads");
-        let topology = Topology::from_arena(&arena);
-        let classes = classify(&arena);
-        let receptor = LayerData::build(
+        let receptor = build(
             &arena,
-            &topology,
-            &classes,
             &Layer::new(AtomSet::Polymer, Style::element(Representation::Sticks)).only(PoseId(0)),
         );
         assert_eq!(receptor.atoms.len(), arena.atom_count() - 31 - 31);
@@ -920,10 +1116,8 @@ mod tests {
                 .all(|s| (s[0] as usize) < receptor.atoms.len()
                     && (s[1] as usize) < receptor.atoms.len())
         );
-        let ligands = LayerData::build(
+        let ligands = build(
             &arena,
-            &topology,
-            &classes,
             &Layer::new(AtomSet::Ligand, Style::element(Representation::Sticks)),
         );
         assert_eq!(ligands.pose_atoms[0].len(), 31);
@@ -934,16 +1128,7 @@ mod tests {
     #[test]
     fn colour_schemes() {
         let arena = reference();
-        let classes = classify(&arena);
-        let topology = Topology::from_arena(&arena);
-        let build = |style| {
-            LayerData::build(
-                &arena,
-                &topology,
-                &classes,
-                &Layer::new(AtomSet::All, style),
-            )
-        };
+        let build = |style| build(&arena, &Layer::new(AtomSet::All, style));
         let element_of = |i: usize| arena.elements()[i];
         let carbons = build(Style::carbons(
             Representation::Sticks,
@@ -966,5 +1151,124 @@ mod tests {
         assert_ne!(pose_srgb(0), pose_srgb(1));
         assert_eq!(hsl_srgb(0.0, 1.0, 0.5), 0xff0000);
         assert_eq!(hsl_srgb(240.0, 1.0, 0.5), 0x0000ff);
+    }
+
+    #[test]
+    fn the_cartoon_trace_follows_each_chain_and_breaks_at_gaps() {
+        use trace_flags::*;
+        let arena = reference();
+        let context = Context::new(&arena);
+        let layer = Layer::new(
+            AtomSet::Polymer,
+            Style::uniform(Representation::Cartoon, ColorScheme::SecondaryStructure),
+        );
+        let data = LayerData::build(&arena, &context, &layer);
+        let names = arena.atom_names();
+        let with_ca = arena
+            .residues()
+            .iter()
+            .filter(|r| {
+                r.atoms
+                    .clone()
+                    .any(|a| names[a].as_str() == "CA" && context.classes[a] == AtomClass::Polymer)
+            })
+            .count();
+        assert_eq!(data.trace.len(), with_ca);
+        assert_eq!(data.trace_colors.len(), with_ca);
+        assert_eq!(data.pose_trace[0], 0..with_ca as u32);
+        assert!(data.sticks.is_empty(), "a cartoon draws no sticks");
+
+        let positions = arena.positions();
+        let ca = |record: &[u32; 4]| Vec3::from(positions[record[0] as usize]);
+        let (mut stretches, mut ends) = (0, 0);
+        for (i, record) in data.trace.iter().enumerate() {
+            let flags = record[3];
+            stretches += usize::from(flags & FIRST != 0);
+            ends += usize::from(flags & LAST != 0);
+            // Inside a stretch, consecutive CAs are bonded neighbours.
+            if flags & FIRST == 0 {
+                assert!(ca(record).distance(ca(&data.trace[i - 1])) < CA_LINK);
+            } else if i > 0 {
+                assert_ne!(
+                    data.trace[i - 1][3] & LAST,
+                    0,
+                    "a stretch starts after one ends"
+                );
+            }
+            // The state is the residue's secondary structure.
+            let residue = arena.residue_indices()[record[0] as usize] as usize;
+            assert_eq!(flags & STATE, context.secondary[residue] as u32);
+        }
+        assert_eq!(stretches, ends);
+        // 4WKQ's kinase domain has a few unmodelled loops: several stretches.
+        assert!((2..20).contains(&stretches), "{stretches} stretches");
+
+        // After orientation, consecutive C→O guides agree in direction.
+        let guide = |record: &[u32; 4]| {
+            let g = Vec3::from(positions[record[1] as usize])
+                - Vec3::from(positions[record[2] as usize]);
+            if record[3] & FLIP != 0 { -g } else { g }
+        };
+        for pair in data.trace.windows(2) {
+            if pair[1][3] & FIRST == 0 {
+                assert!(guide(&pair[0]).dot(guide(&pair[1])) >= 0.0);
+            }
+        }
+        // Strands do flip: their peptide planes alternate.
+        assert!(data.trace.iter().any(|r| r[3] & FLIP != 0));
+    }
+
+    #[test]
+    fn pocket_side_chains_keep_ca_and_drop_the_backbone() {
+        let arena = reference();
+        let side_chains = build(
+            &arena,
+            &Layer::new(
+                AtomSet::PocketSideChains { radius: 4.5 },
+                Style::element(Representation::Sticks),
+            ),
+        );
+        let whole = build(
+            &arena,
+            &Layer::new(
+                AtomSet::Pocket { radius: 4.5 },
+                Style::element(Representation::Sticks),
+            ),
+        );
+        let names = arena.atom_names();
+        let name = |a: &u32| names[*a as usize].as_str();
+        assert!(
+            side_chains
+                .atoms
+                .iter()
+                .all(|a| !matches!(name(a), "N" | "C" | "O"))
+        );
+        assert_eq!(
+            side_chains.atoms.iter().filter(|a| name(a) == "CA").count(),
+            whole.atoms.iter().filter(|a| name(a) == "CA").count()
+        );
+        assert!(side_chains.atoms.iter().all(|a| whole.atoms.contains(a)));
+    }
+
+    #[test]
+    fn secondary_structure_colours() {
+        let arena = reference();
+        let context = Context::new(&arena);
+        let data = LayerData::build(
+            &arena,
+            &context,
+            &Layer::new(
+                AtomSet::Polymer,
+                Style::uniform(Representation::Cartoon, ColorScheme::SecondaryStructure),
+            ),
+        );
+        for (record, &color) in data.trace.iter().zip(&data.trace_colors) {
+            let expected = SECONDARY_PALETTE[match record[3] & trace_flags::STATE {
+                1 => 0,
+                2 => 1,
+                _ => 2,
+            }];
+            assert_eq!(color, pack(expected));
+        }
     }
 }

@@ -12,7 +12,8 @@
 //! Looks: `soft` (default), `full`, `figure`, `illustrative`, `simple`.
 //! Layers: `complex` (default: polymer sticks with carbons by chain, ligand
 //! ball & stick), `shared` (the first pose as a shared receptor under every
-//! pose's ligand), or everything as `spheres`, `ball` or `sticks`.
+//! pose's ligand), `cartoon` (coloured by secondary structure, with the
+//! ligands), or everything as `spheres`, `ball` or `sticks`.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -69,6 +70,7 @@ fn parse() -> Result<Args, String> {
                 parsed.layers = match value()?.as_str() {
                     "complex" => preset::complex(),
                     "shared" => preset::shared_receptor(PoseId(0)),
+                    "cartoon" => preset::cartoon(),
                     "spheres" => preset::whole(Representation::SpaceFilling),
                     "ball" => preset::whole(Representation::BallAndStick),
                     "sticks" => preset::whole(Representation::Sticks),

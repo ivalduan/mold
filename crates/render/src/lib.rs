@@ -31,6 +31,7 @@ mod look;
 pub mod ray;
 mod renderer;
 mod scene;
+pub mod secondary;
 mod shadow;
 mod style;
 
