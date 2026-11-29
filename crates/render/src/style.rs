@@ -127,12 +127,12 @@ pub fn covalent_radius(element: Element) -> f32 {
     }
 }
 
-/// Linear RGB(A) colour of an element: Jmol's CPK palette, carbon a little
-/// lighter so it reads on a dark background, and nitrogen, oxygen and
-/// sulfur a little softer than Jmol's (pure CPK red and blue are harsh under
-/// occlusion lighting and in print). Unlisted elements are pink.
-pub fn element_color(element: Element) -> [f32; 4] {
-    let srgb: u32 = match element.atomic_number() {
+/// The colour of an element as sRGB `0xRRGGBB`: Jmol's CPK palette, carbon
+/// a little lighter so it reads on a dark background, and nitrogen, oxygen
+/// and sulfur a little softer than Jmol's (pure CPK red and blue are harsh
+/// under occlusion lighting and in print). Unlisted elements are pink.
+pub fn element_srgb(element: Element) -> u32 {
+    match element.atomic_number() {
         1 => 0xffffff,
         5 => 0xffb5b5,
         6 => 0xa0a0a0,
@@ -154,10 +154,44 @@ pub fn element_color(element: Element) -> [f32; 4] {
         35 => 0xa62929,
         53 => 0x940094,
         _ => 0xff1493,
-    };
-    let channel = |shift: u32| srgb_to_linear(((srgb >> shift) & 0xff) as f32 / 255.0);
-    [channel(16), channel(8), channel(0), 1.0]
+    }
 }
+
+/// Linear RGBA of an element ([`element_srgb`], decoded).
+pub fn element_color(element: Element) -> [f32; 4] {
+    let [r, g, b] = srgb_hex_to_linear(element_srgb(element));
+    [r, g, b, 1.0]
+}
+
+/// `0xRRGGBB` (sRGB) as linear RGB.
+pub fn srgb_hex_to_linear(srgb: u32) -> [f32; 3] {
+    let channel = |shift: u32| srgb_to_linear(((srgb >> shift) & 0xff) as f32 / 255.0);
+    [channel(16), channel(8), channel(0)]
+}
+
+/// Carbons of ligands in the presets: amber, apart from every element colour
+/// and from the chain palette.
+pub const LIGAND_CARBON: u32 = 0xf29b30;
+
+/// Chains, in order (sRGB): soft, mid-light tones that keep CPK heteroatoms
+/// readable on their carbons and look restrained in print.
+pub const CHAIN_PALETTE: [u32; 8] = [
+    0x8cb3d9, // blue
+    0xa3cf8c, // sage
+    0xd99ab8, // rose
+    0xb3a3d9, // lavender
+    0x7fc8c0, // teal
+    0xe0d27a, // sand
+    0xc9a18f, // clay
+    0x9fb0bf, // slate
+];
+
+/// AlphaFold's pLDDT bands (sRGB): very high (> 90), confident (70–90), low
+/// (50–70), very low (< 50).
+pub const PLDDT_PALETTE: [u32; 4] = [0x0053d6, 0x65cbf3, 0xffdb13, 0xff7d45];
+
+/// A diverging low → mid → high ramp for B-factors (sRGB).
+pub const B_FACTOR_RAMP: [u32; 3] = [0x3b6fd9, 0xf2f2f2, 0xd9473b];
 
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {

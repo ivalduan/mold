@@ -5,10 +5,12 @@
 
 mod common;
 
+use glam::{Mat3, Vec3};
+use mold_mol::Arena;
 use mold_render::hash::{DHash, dhash};
 use mold_render::{
-    FrameParams, Image, Look, OFFSCREEN_FORMAT, OcclusionQuality, OffscreenTarget, OrbitCamera,
-    Renderer, Representation, Scene, guess_bonds,
+    FrameParams, Image, Layer, Look, OFFSCREEN_FORMAT, OcclusionQuality, OffscreenTarget,
+    OrbitCamera, Renderer, Representation, Scene, preset,
 };
 
 const WIDTH: u32 = 320;
@@ -97,6 +99,19 @@ const LOOK_GOLDEN: [(&str, DHash, f32); 3] = [
     ),
 ];
 
+/// The complex preset ([`preset::complex`]) under `Look::simple()`: the
+/// silhouette of the sticks golden; the amber ligand carbons are what
+/// `amber_pixels` checks.
+const COMPLEX_GOLDEN: (DHash, f32) = (
+    DHash([
+        0x0000000000000020,
+        0x0030023802580138,
+        0x013801b802580298,
+        0x02b0000000000000,
+    ]),
+    7.45,
+);
+
 fn look(name: &str) -> Look {
     let look = match name {
         "soft" => Look::default(),
@@ -120,14 +135,40 @@ fn render_turned(
     look: Look,
     yaw: f32,
 ) -> Image {
-    let arena = common::reference_arena();
-    let bonds = guess_bonds(&arena);
+    render_layers(
+        gpu,
+        &common::reference_arena(),
+        &preset::whole(representation),
+        look,
+        yaw,
+    )
+}
+
+/// `arena` drawn as `layers` from the golden view turned by `yaw`.
+fn render_layers(
+    gpu: &mold_render::Gpu,
+    arena: &Arena,
+    layers: &[Layer],
+    look: Look,
+    yaw: f32,
+) -> Image {
+    render_view(gpu, arena, layers, look, &|camera| camera.yaw += yaw)
+}
+
+/// `arena` drawn as `layers`, framed, then the camera adjusted by `aim`.
+fn render_view(
+    gpu: &mold_render::Gpu,
+    arena: &Arena,
+    layers: &[Layer],
+    look: Look,
+    aim: &dyn Fn(&mut OrbitCamera),
+) -> Image {
     let mut renderer =
         Renderer::with_occlusion(&gpu.device, OFFSCREEN_FORMAT, OcclusionQuality::low());
-    let mut scene = Scene::new(&gpu.device, &renderer, &arena, &bonds).expect("scene");
+    let mut scene = Scene::with_layers(&gpu.device, &renderer, arena, layers).expect("scene");
     let bounds = scene.visible_bounds().expect("atoms");
     let mut camera = OrbitCamera::framing(bounds, WIDTH as f32 / HEIGHT as f32);
-    camera.yaw += yaw;
+    aim(&mut camera);
     let mut target = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT);
     target.render(
         &gpu.device,
@@ -136,7 +177,7 @@ fn render_turned(
         &mut scene,
         &FrameParams {
             look,
-            ..FrameParams::new(camera, representation)
+            ..FrameParams::new(camera)
         },
     );
     target.read_rgba(&gpu.device, &gpu.queue)
@@ -279,4 +320,122 @@ fn a_turned_camera_fails_the_golden() {
     let distance = turned.distance(&golden);
     eprintln!("turned 15°: {distance} bits from golden");
     assert!(distance > 2 * TOLERANCE, "{distance} bits");
+}
+
+/// Pixels in the ligand carbons' amber ([`mold_render::LIGAND_CARBON`]):
+/// green about half to four fifths of red, blue well under green. Oxygen
+/// red, sulfur yellow and the chain colours all fall outside.
+fn amber_pixels(image: &Image) -> usize {
+    image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| {
+            let [r, g, b] = [px[0] as f32, px[1] as f32, px[2] as f32];
+            r > 90.0 && g > 0.45 * r && g < 0.8 * r && b < 0.6 * g
+        })
+        .count()
+}
+
+/// The complex preset: polymer sticks with carbons by chain, the ligand in
+/// ball & stick with amber carbons. Checked against its golden, and the
+/// ligand's carbons are on screen in their own colour (none in the
+/// element-coloured picture).
+#[test]
+fn the_complex_preset_matches_its_golden_and_colours_the_ligand_apart() {
+    let Some(gpu) =
+        common::gpu_or_skip("the_complex_preset_matches_its_golden_and_colours_the_ligand_apart")
+    else {
+        return;
+    };
+    let arena = common::reference_arena();
+    let complex = render_layers(&gpu, &arena, &preset::complex(), look("simple"), 0.0);
+    let mut failures = Vec::new();
+    let (golden, golden_coverage) = COMPLEX_GOLDEN;
+    check("complex", &complex, golden, golden_coverage, &mut failures);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    let whole = render_layers(
+        &gpu,
+        &arena,
+        &preset::whole(Representation::Sticks),
+        look("simple"),
+        0.0,
+    );
+    let (ligand, none) = (amber_pixels(&complex), amber_pixels(&whole));
+    eprintln!("amber pixels: complex {ligand}, element colours {none}");
+    assert!(ligand > 40, "only {ligand} ligand-carbon pixels");
+    assert!(none * 10 < ligand, "{none} amber pixels without the preset");
+}
+
+/// The normal of the best-fit plane through `points`: the covariance's
+/// smallest axis, by inverse iteration.
+fn plane_normal(points: &[[f32; 3]]) -> Vec3 {
+    let n = points.len() as f32;
+    let mean = points.iter().map(|&p| Vec3::from(p)).sum::<Vec3>() / n;
+    let mut cov = Mat3::ZERO;
+    for &p in points {
+        let d = Vec3::from(p) - mean;
+        cov += Mat3::from_cols(d * d.x, d * d.y, d * d.z);
+    }
+    let inverse = (cov + Mat3::IDENTITY * 1e-3).inverse();
+    let mut v = Vec3::new(0.3, 0.5, 0.8).normalize();
+    for _ in 0..50 {
+        v = (inverse * v).normalize();
+    }
+    v
+}
+
+/// Bond orders are drawn: gefitinib from its SDF (Kekulé rings, so double
+/// bonds), seen face-on, differs from the same atoms with every bond single
+/// by the thin sticks beside its double bonds. The copy has no bonds in the
+/// arena, so the scene guesses them: the same connectivity, all single.
+#[test]
+fn bond_orders_add_sticks_beside_double_bonds() {
+    let Some(gpu) = common::gpu_or_skip("bond_orders_add_sticks_beside_double_bonds") else {
+        return;
+    };
+    let mut with_orders = Arena::new();
+    mold_mol::sdf::read_sdf_file(
+        &mut with_orders,
+        common::fixture("egfr/reference_ligand.sdf"),
+    )
+    .expect("reference_ligand.sdf reads");
+    let mut single = Arena::new();
+    common::copy_pose(
+        &with_orders,
+        mold_mol::PoseId(0),
+        &mut single,
+        "single",
+        |p| p,
+    );
+    // Looking down the ligand's mean plane.
+    let normal = plane_normal(with_orders.positions());
+    let face_on = |camera: &mut OrbitCamera| {
+        camera.pitch = normal.y.clamp(-0.99, 0.99).asin();
+        camera.yaw = normal.x.atan2(normal.z);
+    };
+    let sticks = preset::whole(Representation::Sticks);
+    let a = render_view(&gpu, &with_orders, &sticks, look("simple"), &face_on);
+    let b = render_view(&gpu, &single, &sticks, look("simple"), &face_on);
+    common::write_bmp(&a, "gefitinib-bond-orders");
+    common::write_bmp(&b, "gefitinib-single-bonds");
+    let covered = (coverage(&b) / 100.0 * (WIDTH * HEIGHT) as f32) as usize;
+    let differing = a
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.rgba.as_chunks::<4>().0)
+        .filter(|(x, y)| x != y)
+        .count();
+    eprintln!("{differing} pixels differ; {covered} covered with single bonds");
+    // About eight double bonds of ~20 pixels each at this size (8.5% of the
+    // covered pixels on the dev box); the same frame twice differs by none
+    // (`rendering_is_deterministic`).
+    assert!(
+        differing * 20 > covered,
+        "bond orders change only {differing} of {covered} pixels"
+    );
 }

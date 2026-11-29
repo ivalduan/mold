@@ -16,6 +16,7 @@ use mold_mol::{Arena, PoseId};
 
 use crate::camera::OrbitCamera;
 use crate::gpu::Gpu;
+use crate::layer::{Layer, preset};
 use crate::look::Look;
 use crate::renderer::{FrameParams, FrameTargets, Pick, Renderer, pick};
 use crate::scene::Scene;
@@ -64,11 +65,14 @@ pub enum Msg {
         height: u32,
     },
     Pointer(Pointer),
-    /// Uploads an arena and its bonds (global atom index pairs) and frames it.
+    /// Uploads an arena, drawn with the current layers, and frames it. Bonds
+    /// come from the arena (guessed for poses that have none).
     LoadScene {
         arena: Arc<Arena>,
-        bonds: Vec<[u32; 2]>,
     },
+    /// What is drawn and how ([`preset::complex`] until set).
+    SetLayers(Vec<Layer>),
+    /// Everything in one representation: [`preset::whole`].
     SetRepresentation(Representation),
     /// Lighting, silhouettes, fog, background, antialiasing samples.
     SetLook(Look),
@@ -156,11 +160,7 @@ impl RenderHost {
     /// Creates the instance on `backends` (the viewport backend's, e.g. DX12
     /// on Windows), the device, and the render thread.
     pub fn new(backends: wgpu::Backends, events: Sender<Event>) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let gpu = Gpu::from_instance(&instance, None, "mold viewport")
+        let (instance, gpu) = Gpu::create(backends, "mold viewport")
             .map_err(|e| format!("{e} (backends {backends:?})"))?;
         let adapter = gpu.adapter_name();
         let config = surface_config();
@@ -265,7 +265,7 @@ struct RenderLoop {
     targets: Option<FrameTargets>,
     loaded: Option<Loaded>,
     camera: OrbitCamera,
-    representation: Representation,
+    layers: Vec<Layer>,
     look: Look,
     selected: Option<u32>,
     fit_pending: bool,
@@ -295,7 +295,7 @@ impl RenderLoop {
             targets: None,
             loaded: None,
             camera: OrbitCamera::default(),
-            representation: Representation::default(),
+            layers: preset::complex(),
             look: Look::default(),
             selected: None,
             fit_pending: false,
@@ -355,6 +355,16 @@ impl RenderLoop {
         (self.config.width as f32, self.config.height as f32)
     }
 
+    fn set_layers(&mut self, layers: Vec<Layer>) {
+        if let Some(loaded) = &mut self.loaded {
+            loaded
+                .scene
+                .set_layers(&self.gpu.device, &self.renderer, &loaded.arena, &layers);
+        }
+        self.layers = layers;
+        self.dirty = true;
+    }
+
     /// Returns false on shutdown.
     fn handle(&mut self, msg: Msg) -> bool {
         match msg {
@@ -365,8 +375,8 @@ impl RenderLoop {
             }
             Msg::Resize { width, height } => self.resize(width, height),
             Msg::Pointer(pointer) => self.pointer(pointer),
-            Msg::LoadScene { arena, bonds } => {
-                match Scene::new(&self.gpu.device, &self.renderer, &arena, &bonds) {
+            Msg::LoadScene { arena } => {
+                match Scene::with_layers(&self.gpu.device, &self.renderer, &arena, &self.layers) {
                     Ok(scene) => {
                         self.events
                             .send(Event::SceneLoaded {
@@ -385,9 +395,9 @@ impl RenderLoop {
                     }
                 }
             }
+            Msg::SetLayers(layers) => self.set_layers(layers),
             Msg::SetRepresentation(representation) => {
-                self.representation = representation;
-                self.dirty = true;
+                self.set_layers(preset::whole(representation));
             }
             Msg::SetLook(look) => {
                 self.look = look;
@@ -619,7 +629,7 @@ impl RenderLoop {
         let params = FrameParams {
             selected: self.selected,
             look: self.look,
-            ..FrameParams::new(self.camera, self.representation)
+            ..FrameParams::new(self.camera)
         };
         let targets = self.targets.as_mut().expect("created above");
         match &mut self.loaded {

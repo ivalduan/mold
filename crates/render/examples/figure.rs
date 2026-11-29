@@ -3,44 +3,52 @@
 //!
 //! ```text
 //! cargo run -p mold-render --release --example figure -- fixtures/egfr/reference.cif \
-//!     --look figure --rep spheres --size 1600x1200 --ortho --out egfr.png
+//!     --look figure --rep complex --size 1600x1200 --ortho --out egfr.png
+//! cargo run -p mold-render --release --example figure -- fixtures/egfr/receptor.cif \
+//!     fixtures/egfr/reference_ligand.sdf --rep shared --out docked.png
 //! ```
+//! Inputs: PDB / mmCIF structures and SDF files, all into one arena, one pose
+//! per structure or SDF record, in order.
 //! Looks: `soft` (default), `full`, `figure`, `illustrative`, `simple`.
-//! Representations: `spheres` (default), `ball`, `sticks`.
+//! Layers: `complex` (default: polymer sticks with carbons by chain, ligand
+//! ball & stick), `shared` (the first pose as a shared receptor under every
+//! pose's ligand), or everything as `spheres`, `ball` or `sticks`.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use mold_mol::Arena;
+use mold_mol::PoseId;
 use mold_render::{
-    FrameParams, Gpu, Look, OFFSCREEN_FORMAT, OffscreenTarget, OrbitCamera, Renderer,
-    Representation, Scene, guess_bonds,
+    FrameParams, Gpu, Layer, Look, OFFSCREEN_FORMAT, OffscreenTarget, OrbitCamera, Renderer,
+    Representation, Scene, preset,
 };
 
 struct Args {
-    input: PathBuf,
+    inputs: Vec<PathBuf>,
     look: Look,
-    representation: Representation,
+    layers: Vec<Layer>,
     size: (u32, u32),
     orthographic: bool,
     yaw: f32,
     pitch: f32,
+    zoom: f32,
     out: PathBuf,
 }
 
 fn parse() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
     let mut parsed = Args {
-        input: PathBuf::new(),
+        inputs: Vec::new(),
         look: Look::default(),
-        representation: Representation::SpaceFilling,
+        layers: preset::complex(),
         size: (1600, 1200),
         orthographic: false,
         yaw: 0.6,
         pitch: 0.35,
+        zoom: 1.0,
         out: PathBuf::from("figure.png"),
     };
-    let mut input = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -58,11 +66,13 @@ fn parse() -> Result<Args, String> {
                 }
             }
             "--rep" => {
-                parsed.representation = match value()?.as_str() {
-                    "spheres" => Representation::SpaceFilling,
-                    "ball" => Representation::BallAndStick,
-                    "sticks" => Representation::Sticks,
-                    other => return Err(format!("unknown representation {other}")),
+                parsed.layers = match value()?.as_str() {
+                    "complex" => preset::complex(),
+                    "shared" => preset::shared_receptor(PoseId(0)),
+                    "spheres" => preset::whole(Representation::SpaceFilling),
+                    "ball" => preset::whole(Representation::BallAndStick),
+                    "sticks" => preset::whole(Representation::Sticks),
+                    other => return Err(format!("unknown layers {other}")),
                 }
             }
             "--size" => {
@@ -86,16 +96,19 @@ fn parse() -> Result<Args, String> {
                     .map_err(|e| e.to_string())?
                     .to_radians()
             }
+            "--zoom" => parsed.zoom = value()?.parse().map_err(|_| "--zoom F")?,
             "--samples" => {
                 parsed.look.samples = value()?.parse().map_err(|_| "--samples N")?;
             }
             "--white" => parsed.look.background = [1.0; 3],
             "--out" => parsed.out = PathBuf::from(value()?),
-            _ if !arg.starts_with("--") => input = Some(PathBuf::from(arg)),
+            _ if !arg.starts_with("--") => parsed.inputs.push(PathBuf::from(arg)),
             _ => return Err(format!("unknown flag {arg}")),
         }
     }
-    parsed.input = input.ok_or("usage: figure <structure> [flags]")?;
+    if parsed.inputs.is_empty() {
+        return Err("usage: figure <structure or sdf>... [flags]".into());
+    }
     Ok(parsed)
 }
 
@@ -112,13 +125,23 @@ fn main() {
         std::process::exit(1);
     });
     let mut arena = Arena::new();
-    mold_mol::io::read_file(&mut arena, &args.input, &Default::default()).unwrap_or_else(|e| {
-        eprintln!("{}: {e}", args.input.display());
-        std::process::exit(1);
-    });
-    let bonds = guess_bonds(&arena);
+    for input in &args.inputs {
+        let sdf = input
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sdf"));
+        let read = if sdf {
+            mold_mol::sdf::read_sdf_file(&mut arena, input).map(|_| ())
+        } else {
+            mold_mol::io::read_file(&mut arena, input, &Default::default()).map(|_| ())
+        };
+        read.unwrap_or_else(|e| {
+            eprintln!("{}: {e}", input.display());
+            std::process::exit(1);
+        });
+    }
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let mut scene = Scene::new(&gpu.device, &renderer, &arena, &bonds).expect("scene");
+    let mut scene =
+        Scene::with_layers(&gpu.device, &renderer, &arena, &args.layers).expect("scene");
     let (width, height) = args.size;
     let mut camera = OrbitCamera {
         yaw: args.yaw,
@@ -130,9 +153,10 @@ fn main() {
         scene.visible_bounds().expect("atoms"),
         width as f32 / height as f32,
     );
+    camera.distance /= args.zoom.max(0.01);
     let params = FrameParams {
         look: args.look,
-        ..FrameParams::new(camera, args.representation)
+        ..FrameParams::new(camera)
     };
     let mut target = OffscreenTarget::new(&gpu.device, width, height);
     let started = Instant::now();
@@ -140,9 +164,10 @@ fn main() {
         target.render_converged(&gpu.device, &gpu.queue, &mut renderer, &mut scene, &params);
     let image = target.read_rgba(&gpu.device, &gpu.queue);
     eprintln!(
-        "{}: {} atoms, {frames} frames in {:.0} ms on {}",
-        args.input.display(),
+        "{} poses, {} atoms, {} bonds: {frames} frames in {:.0} ms on {}",
+        arena.pose_count(),
         arena.atom_count(),
+        scene.bond_count(),
         started.elapsed().as_secs_f32() * 1000.0,
         gpu.adapter_name()
     );
