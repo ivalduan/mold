@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lib]
+name = "mold_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "mold"
 path = "src/main.rs"
@@ -17,6 +21,12 @@ mold-graph.workspace = true
 mold-recipe.workspace = true
 mold-nodes.workspace = true
 mold-jobs.workspace = true
+# Writing artefacts needs the payload types the ports carry (`nodes` owns that
+# convention): mol arenas and polars pose tables. Both crates are already in the
+# domain band, so this is no new workspace dependency and no layering change.
+mold-mol.workspace = true
+polars.workspace = true
+clap.workspace = true
 
 [lints]
 workspace = true

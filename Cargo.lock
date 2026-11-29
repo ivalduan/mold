@@ -4352,10 +4352,13 @@ dependencies = [
 name = "mold-cli"
 version = "0.0.0"
 dependencies = [
+ "clap",
  "mold-graph",
  "mold-jobs",
+ "mold-mol",
  "mold-nodes",
  "mold-recipe",
+ "polars",
 ]
 
 [[package]]

@@ -2,7 +2,13 @@
 
 A recipe is a Mold graph as TOML: what the canvas shows, in a form that reads well, diffs line by line in Git and replays headless (product principle #2). It is a projection of `mold_graph::Graph`, plus two optional sections that never affect a result: canvas layout and provenance.
 
-Code: `mold_recipe::{to_toml, from_toml, from_toml_with}`. Fixture: [`tests/fixtures/egfr_cofold.toml`](tests/fixtures/egfr_cofold.toml) (hand-written, with comments).
+Code: `mold_recipe::{to_toml, from_toml, from_toml_with}`. Fixtures: [`tests/fixtures/egfr_cofold.toml`](tests/fixtures/egfr_cofold.toml) (hand-written, with comments, covering the whole v0.1 graph) and [`crates/cli/tests/fixtures/egfr_mock_cofold.toml`](../cli/tests/fixtures/egfr_mock_cofold.toml), which this build can actually replay:
+
+```sh
+cargo run -p mold-cli -- run crates/cli/tests/fixtures/egfr_mock_cofold.toml
+```
+
+Paths inside a recipe are used as written (they are part of a node's cache key, so nothing rewrites them), so run a recipe from the directory its paths assume. The flags, exit codes and artefacts of `mold run` are in [`crates/cli/CLAUDE.md`](../cli/CLAUDE.md).
 
 ## The model: id, kind, label
 
@@ -102,7 +108,7 @@ The executor and failure-policy fields are not part of any cache key: changing t
 `<id> = { x = <number>, y = <number> }`: the world position of each node's top-left corner (`ui-graph`'s `CanvasState::positions`, `f32`). Written as integers when whole. Headless replay ignores the section, it is not part of `Graph` and therefore of no cache key, and a recipe without it loads (the canvas places unpositioned nodes by dependency depth). The camera is not stored: panning would otherwise dirty the file.
 
 ### `[provenance.<id>]`: what produced the results (optional)
-Free-form records per node: `key = value` with parameter-style values. The format fixes only the shape; the writers (the MSA node, worker nodes, `jobs`) own the keys, e.g. `provider` for the MSA provider that answered (architecture: "the recipe records which provider answered"), `worker`, `worker_version`, `model_version`. Nothing fills it yet; it is stored and round-tripped as data. Not part of any cache key.
+Free-form records per node: `key = value` with parameter-style values. The format fixes only the shape; the writers own the keys, e.g. `provider` for the MSA provider that answered (architecture: "the recipe records which provider answered"), `worker`, `model`, `model_version`. `mold run --save-provenance <file>` writes `worker`, `model` and `model_version` for every node that ran a worker, taking the model pin from the worker's manifest; everything else is stored and round-tripped as data. Not part of any cache key.
 
 Layout and provenance may only name nodes of the recipe; entries for other ids are an error on reading and are left out on writing (the canvas keeps positions of removed nodes for undo; the file does not).
 

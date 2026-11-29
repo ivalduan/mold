@@ -1,0 +1,61 @@
+# EGFR 4WKQ and its reference ligand, co-folded by the mock worker and gated.
+#
+#   receptor (load_structure) ──┐
+#                               ├─► cofold (mock-cofold) ─► gate (pose_gate)
+#   ligands  (load_ligands) ────┘
+#
+# The recipe the CLI acceptance tests replay, and a worked example of `mold run`:
+#
+#     cargo build --workspace        # builds both `mold` and `mock-cofold`
+#     cargo run -p mold-cli -- run crates/cli/tests/fixtures/egfr_mock_cofold.toml
+#
+# Paths inside a recipe are resolved as written, so run it from the repository root.
+# Every kind here is a real node (`crates/nodes`); the worker is the deterministic
+# stand-in, so the replay needs no GPU, no Python and no network.
+#
+# `crates/recipe/tests/fixtures/egfr_cofold.toml` is the other fixture: the full
+# eleven-node shape, including kinds this build does not have yet.
+
+[recipe]
+format = 1
+executor = "local"            # a key from ~/.mold/executors.toml, never a host
+
+[node.cofold]
+kind = "cofold"
+label = "mock co-fold"
+timeout = 120.0               # a stuck worker must fail the run, never hang it
+inputs = { ligands = "ligands.ligands", receptor = "receptor.structure" }
+
+[node.cofold.params]
+worker = "mock-cofold"        # its manifest pins the model version
+samples = 3
+seed = 7
+
+[node.gate]
+kind = "pose_gate"
+label = "Pose gate"
+inputs = { poses = "cofold.poses" }
+
+[node.gate.params]
+protein = "polymer"
+
+[node.ligands]
+kind = "load_ligands"
+label = "Gefitinib (the 4WKQ reference ligand)"
+
+[node.ligands.params]
+path = "fixtures/egfr/reference_ligand.sdf"
+
+[node.receptor]
+kind = "load_structure"
+label = "EGFR 4WKQ"
+
+[node.receptor.params]
+path = "fixtures/egfr/receptor.cif"
+
+# Canvas positions: optional, ignored by headless replay.
+[layout.positions]
+receptor = { x = 0, y = 0 }
+ligands = { x = 0, y = 220 }
+cofold = { x = 280, y = 80 }
+gate = { x = 560, y = 80 }

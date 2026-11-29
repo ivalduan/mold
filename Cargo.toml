@@ -71,6 +71,16 @@ toml = "1.2.2"
 # Both already in the lock through other crates, so this adds no new crate.
 windows-sys = "0.61"
 libc = "0.2"
+# cli: argument parsing, `--help` and usage errors for the `mold` binary. The builder
+# API, not the derive one: `derive` would pull clap_derive and heck, while clap,
+# clap_builder, clap_lex and anstyle are already in the lock (criterion), so this adds
+# no new crate. `color` and `suggestions` are off for the same reason (anstream, strsim).
+clap = { version = "4.6.10", default-features = false, features = [
+    "std",
+    "help",
+    "usage",
+    "error-context",
+] }
 
 # Dev only: property tests and benchmarks (geom first; any crate may use them).
 proptest = "1.12"
