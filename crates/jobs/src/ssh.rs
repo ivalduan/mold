@@ -983,6 +983,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The refusal, with its premise established rather than inherited: a shell
+    /// function shadows the `command` builtin, so every `command -v` the wrapper runs
+    /// reports "not found" — what a host with neither tool answers, on any machine,
+    /// whatever it happens to have installed and wherever its shell happens to look.
+    /// (This test's integration twin first emptied `PATH` instead, and the Windows CI
+    /// runner's shell found `perl` regardless, so the worker ran.)
+    #[test]
+    fn with_no_way_to_make_a_process_group_the_wrapper_refuses_before_the_worker() {
+        let Some(sh) = a_posix_shell() else {
+            if cfg!(unix) {
+                panic!("every Unix has /bin/sh: this test must not skip here");
+            }
+            eprintln!("skipped: no POSIX shell to run the remote scripts with");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("mold-nogroup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let slash = dir.to_string_lossy().replace('\\', "/");
+        let remote = Remote {
+            dir: slash.clone(),
+            parent: slash.clone(),
+            pgid: format!("{slash}/0.pgid"),
+            cancel: format!("{slash}/0.cancel"),
+            staged: true,
+        };
+        // The "worker" leaves a mark if it ever runs. It must not.
+        let run = run_script(&remote, &["sh".into(), "-c".into(), ": > ran".into()], &[]);
+        let out = Command::new(&sh)
+            .arg("-c")
+            .arg(format!("command() {{ return 1; }}\n{run}"))
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the wrapper");
+
+        assert_eq!(out.status.code(), Some(125), "refused before the worker");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for want in ["setsid", "perl", "process group"] {
+            assert!(stderr.contains(want), "{stderr:?} should mention {want:?}");
+        }
+        assert!(
+            !dir.join("ran").exists(),
+            "the worker must not start on a host where it could not be killed"
+        );
+        assert!(
+            !std::path::Path::new(&remote.pgid).exists(),
+            "and no process group is claimed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_kill_command_writes_the_sentinel_before_it_reads_the_pgid() {
         let s = kill_script(&job_remote(MIN, "0"));

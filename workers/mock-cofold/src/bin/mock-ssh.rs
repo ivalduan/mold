@@ -16,14 +16,15 @@
 //!   process-tree kill does) leaves the "remote" side running — which is exactly the
 //!   case the remote kill has to handle, and what this double exists to prove.
 //! - `PATH` for the child starts with this binary's own directory, so the "remote"
-//!   host has `mock-cofold` and nothing else of ours. A `bare…` host gets *only*
-//!   that directory, so it has neither `setsid` nor `perl` and the wrapper refuses
-//!   to start the worker.
+//!   host has `mock-cofold` and nothing else of ours.
+//! - A `bare…` host is one with no way to make a process group: the command is
+//!   prefixed with [`DENY_COMMAND_V`], so every `command -v` in the wrapper fails
+//!   and it refuses to start the worker.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 
-use mold_mock_cofold::double::{HostMode, NO_SHELL, SIGNALLED, posix_shell};
+use mold_mock_cofold::double::{DENY_COMMAND_V, HostMode, NO_SHELL, SIGNALLED, posix_shell};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,6 +51,13 @@ fn main() {
         )
     };
 
+    // A `bare…` host finds no process-group mechanism: the shadow makes every
+    // `command -v` in the wrapper fail, whatever this machine happens to have
+    // installed and wherever its shell happens to look.
+    let command = match mode {
+        HostMode::Bare => format!("{DENY_COMMAND_V}\n{command}"),
+        _ => command,
+    };
     let mut cmd = Command::new(&sh);
     cmd.arg("-c")
         .arg(&command)
@@ -59,11 +67,9 @@ fn main() {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
+        let path = std::env::var_os("PATH").unwrap_or_default();
         let mut dirs = vec![dir.to_path_buf()];
-        if mode != HostMode::Bare {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            dirs.extend(std::env::split_paths(&path));
-        }
+        dirs.extend(std::env::split_paths(&path));
         if let Ok(joined) = std::env::join_paths(dirs) {
             cmd.env("PATH", joined);
         }

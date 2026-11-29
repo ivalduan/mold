@@ -344,6 +344,15 @@ fn cancel_kills_the_remote_process_group_including_a_grandchild() {
     );
     assert!(items.cancelled);
 
+    // **Wait for the executor to go idle before reading anything a run wrote.** A
+    // cancelled cook returns as soon as the engine has every item's result, which is
+    // sent from the job thread *before* that thread finishes unwinding — and the
+    // remote kill's own record is written in there, on the way out. Linux CI caught
+    // this: the whole cancel took 0.17 s and the test read `ssh-kill.log` while it
+    // was still the empty file the killer's log had just been created as. `wait_idle`
+    // is the barrier (nothing queued, nothing running), not a sleep.
+    assert!(ex.executor("box", vec![]).unwrap().wait_idle(PATIENCE));
+
     let dirs = shared.all_dirs();
     let all: Vec<u32> = dirs
         .iter()
@@ -378,7 +387,6 @@ fn cancel_kills_the_remote_process_group_including_a_grandchild() {
         assert_eq!(it.state, ItemState::Cancelled);
         assert!(cache.get(&it.key).is_none(), "{} was cached", it.id);
     }
-    assert!(ex.executor("box", vec![]).unwrap().wait_idle(PATIENCE));
 }
 
 // ---- Failures ------------------------------------------------------------------------
@@ -470,31 +478,23 @@ fn a_host_that_cannot_make_a_process_group_refuses_to_run_the_worker() {
     if !have_shell("ssh without setsid or perl") {
         return;
     }
-    let tmp = TempDir::new("ssh-bare");
-    let shared = Arc::new(Shared::default());
-    let reg = registry(1, &shared);
-    // A `bare…` host gives the command it runs an empty `PATH`, and a `shared_fs`
-    // profile sends exactly one command — the run — so that is the one stripped. The
-    // wrapper reaches its check with builtins alone (`cd`, `command -v`, `echo`),
-    // finds neither `setsid` nor `perl`, and refuses to start the worker: a run that
-    // cannot be killed as a group (ADR-0009 §7) would risk the orphan Linux CI
-    // caught when the group came from the shell's job control.
-    let ex = Executors::new(
-        shared_fs_profile("bare-box", &tmp.0.join("box")),
+    // A `bare…` host is one where the wrapper can find no way to make a process
+    // group: the double shadows the shell's `command` builtin so every `command -v`
+    // reports "not found" (`double::DENY_COMMAND_V`). The premise is the test's, not
+    // the machine's — the first version of this test emptied `PATH` instead and
+    // Windows CI found `perl` anyway, so the item ran and was cached.
+    //
+    // Everything after that is production code: the wrapper's `else` branch, its
+    // message, exit 125, and the executor turning it into a failed, uncached item.
+    // Staging succeeds first, as it would on a real host.
+    let (state, e) = cook_one_remote(
+        "ssh-bare",
+        "bare-box",
+        "",
         workers(),
-        &tmp.0,
+        &[("samples", 1i64.into())],
     );
-    let g = graph(&reg, Some("box"), &[("samples", 1i64.into())]);
-    let cache = Arc::new(MemoryCache::new());
-    let items = engine(&ex, &reg, cache.clone(), &g).cook(&g, &[]).unwrap();
-    let it = &items.items(&id("cofold"))[0];
-    assert!(cache.get(&it.key).is_none(), "nothing refused is cached");
-    let e = it
-        .error
-        .as_ref()
-        .map(ToString::to_string)
-        .unwrap_or_default();
-    assert_eq!(it.state, ItemState::Failed, "{e}");
+    assert_eq!(state, ItemState::Failed, "{e}");
     for w in [
         "neither `setsid`",
         "nor `perl`",

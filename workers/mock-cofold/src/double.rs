@@ -41,11 +41,25 @@ pub enum HostMode {
     /// Forward this many lines of the worker's stdout, then die like a dropped
     /// connection, leaving the "remote" side running.
     Drop(usize),
-    /// A host with nothing on its `PATH`: no `setsid`, no `perl`, so the remote
-    /// wrapper cannot give the worker its own process group and refuses to start it
-    /// rather than risk an orphan (ADR-0009 §7).
+    /// A host where no process-group mechanism can be found: neither `setsid` nor
+    /// `perl`, so the remote wrapper refuses to start the worker rather than risk an
+    /// orphan (ADR-0009 §7). Denied with [`DENY_COMMAND_V`], not by emptying `PATH`:
+    /// a lookup that *happens* to fail is the host's business, and Windows CI proved
+    /// it is not ours to assume — the runner's shell still found `perl` with `PATH`
+    /// stripped to a single directory.
     Bare,
 }
+
+/// Prepended to a [`HostMode::Bare`] host's command: a shell function that shadows
+/// the `command` builtin, so every `command -v <tool>` in the wrapper reports "not
+/// found". `command` is a *regular* builtin, which POSIX function lookup takes
+/// precedence over, in dash, bash, ksh and zsh alike.
+///
+/// The denial is the hostile condition under test, so the double is the right place
+/// for it — unlike *providing* a mechanism, which would test the stand-in instead of
+/// the host. Everything it denies, the production wrapper then handles for real: its
+/// `else` branch, its message and its exit code.
+pub const DENY_COMMAND_V: &str = "command() { return 1; }";
 
 impl HostMode {
     /// From a `[user@]host` destination (or a `host:path` argument's host).
