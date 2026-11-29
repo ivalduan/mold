@@ -9,7 +9,7 @@ use glam::Vec3;
 use mold_mol::{Arena, AtomName, AtomRecord, Element};
 use mold_render::{
     FrameParams, Gpu, Image, Lighting, Look, OFFSCREEN_FORMAT, OcclusionQuality, OffscreenTarget,
-    OrbitCamera, Renderer, Representation, Scene,
+    OrbitCamera, Renderer, Scene,
 };
 
 const WIDTH: u32 = 400;
@@ -68,7 +68,7 @@ impl Rig {
     }
 
     fn converged(&mut self, arena: &Arena, params: &FrameParams) -> Image {
-        let mut scene = Scene::new(&self.gpu.device, &self.renderer, arena, &[]).expect("scene");
+        let mut scene = Scene::new(&self.gpu.device, &self.renderer, arena).expect("scene");
         self.target.render_converged(
             &self.gpu.device,
             &self.gpu.queue,
@@ -121,7 +121,7 @@ fn occlusion_darkens_contacts() {
     let mut ratio = |lighting| {
         let params = FrameParams {
             look: plain(lighting),
-            ..FrameParams::new(camera, Representation::SpaceFilling)
+            ..FrameParams::new(camera)
         };
         let alone = luma(&rig.converged(&lone, &params), pixel_of(&camera, probe));
         let packed = luma(&rig.converged(&flanked, &params), pixel_of(&camera, probe));
@@ -172,7 +172,7 @@ fn key_light_shadow_falls_away_from_the_light() {
     let mut contrast = |lighting| {
         let params = FrameParams {
             look: plain(lighting),
-            ..FrameParams::new(camera, Representation::SpaceFilling)
+            ..FrameParams::new(camera)
         };
         let image = rig.converged(&arena, &params);
         let dark = luma(&image, pixel_of(&camera, shadowed));
@@ -196,9 +196,9 @@ fn still_views_converge_and_changes_start_over() {
     };
     let mut rig = Rig::new(gpu);
     let arena = carbons(&[[0.0, 0.0, 0.0], [2.6, 0.4, 0.0]]);
-    let mut scene = Scene::new(&rig.gpu.device, &rig.renderer, &arena, &[]).expect("scene");
+    let mut scene = Scene::new(&rig.gpu.device, &rig.renderer, &arena).expect("scene");
     let camera = front_camera(Vec3::new(1.3, 0.2, 0.0), 5.0);
-    let mut params = FrameParams::new(camera, Representation::SpaceFilling);
+    let mut params = FrameParams::new(camera);
     params.look.samples = 8;
     let (device, queue) = (&rig.gpu.device, &rig.gpu.queue);
 
@@ -250,7 +250,7 @@ fn every_look_renders_the_fixture() {
     let mut rig = Rig::new(gpu);
     let arena = common::reference_arena();
     let bounds = {
-        let scene = Scene::new(&rig.gpu.device, &rig.renderer, &arena, &[]).unwrap();
+        let scene = Scene::new(&rig.gpu.device, &rig.renderer, &arena).unwrap();
         scene.visible_bounds().unwrap()
     };
     for look in [
@@ -263,7 +263,7 @@ fn every_look_renders_the_fixture() {
         camera.fit(bounds, 1.0);
         let params = FrameParams {
             look: Look { samples: 2, ..look },
-            ..FrameParams::new(camera, Representation::SpaceFilling)
+            ..FrameParams::new(camera)
         };
         let image = rig.converged(&arena, &params);
         let background = image.pixel(0, 0);

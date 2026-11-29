@@ -4,7 +4,7 @@
 //! the scene is rendered depth-only from many directions over the sky
 //! (orthographic, around its bounding sphere), and the lighting pass asks
 //! each map whether a point sees that piece of sky. The maps depend on the
-//! scene and the representation, not on the view, so they are baked once —
+//! scene and its layers, not on the view, so they are baked once —
 //! a few directions per frame — and reused while the camera moves. That
 //! gives occlusion that is exact at the scale of the maps, stable under
 //! motion, and free of the halos of screen-space methods.
@@ -13,7 +13,6 @@ use glam::{Mat4, Vec3};
 
 use crate::camera::BoundingSphere;
 use crate::look::{MAX_OCCLUSION_DIRECTIONS, OcclusionQuality, sky_directions};
-use crate::style::Representation;
 
 /// Format of every shadow map: 16 bits over a scene's diameter is well
 /// under 0.01 Å for anything that fits on a screen.
@@ -72,7 +71,6 @@ pub(crate) struct SkyUniform {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SkyStamp {
     pub generation: u64,
-    pub representation: Representation,
 }
 
 /// One scene's baked sky: a depth map per direction, and the uniform the

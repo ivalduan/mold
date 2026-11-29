@@ -1,7 +1,12 @@
 //! Frame-time budget: 500 poses × ~2,400 atoms (the EGFR fixture, replicated
-//! and perturbed in memory) with spheres + sticks, offscreen at 1920×1080.
-//! Measures GPU frame time as submit + wait. Budget: 16.6 ms per frame.
-//! Cartoon ribbons are not in mold-render yet, so the number excludes them.
+//! and perturbed in memory), offscreen at 1920×1080, default look (occlusion
+//! baked, steady-state accumulation frames). Measures GPU frame time as
+//! submit + wait. Budget: 16.6 ms per frame **for 500 poses superimposed
+//! over a shared receptor** (`shared/…`: pose 0's polymer drawn once in the
+//! named representation, every pose's ligand in ball & stick). Full
+//! complexes side by side (`grid/…`) and superimposed (`superimposed/…`)
+//! are measured too; the second is shown on demand and not held to the
+//! budget. Cartoon ribbons are not in mold-render yet.
 //!
 //! ```text
 //! cargo bench -p mold-render --bench frame
@@ -11,14 +16,18 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use mold_mol::{Arena, PoseId};
 use mold_render::{
-    FrameParams, OFFSCREEN_FORMAT, OffscreenTarget, OrbitCamera, Renderer, Representation, Scene,
-    guess_bonds,
+    AtomSet, FrameParams, LIGAND_CARBON, Layer, OFFSCREEN_FORMAT, OffscreenTarget, OrbitCamera,
+    Renderer, Representation, Scene, Style, preset,
 };
+
+/// A benchmark's label and the layers it draws.
+type Variant = (&'static str, Vec<Layer>);
 
 const POSES: usize = 500;
 const WIDTH: u32 = 1920;
@@ -73,23 +82,73 @@ fn frame(c: &mut Criterion) {
     group
         .sample_size(30)
         .measurement_time(Duration::from_secs(8));
-    for (name, spread) in [("grid", true), ("superimposed", false)] {
+    let ball = Representation::BallAndStick;
+    let spheres = Representation::SpaceFilling;
+    let sticks = Representation::Sticks;
+    let shared = |receptor: Representation| {
+        vec![
+            Layer::new(AtomSet::Polymer, Style::element(receptor)).only(PoseId(0)),
+            Layer::new(
+                AtomSet::Ligand,
+                Style::carbons(ball, mold_render::ColorScheme::Uniform(LIGAND_CARBON)),
+            ),
+        ]
+    };
+    // One atom: what every frame costs whatever is drawn (lighting,
+    // present, submit and wait).
+    let one_atom = vec![Layer::new(
+        AtomSet::Atoms(Arc::from([0u32])),
+        Style::element(spheres),
+    )];
+    let cases: [(&str, bool, Vec<Variant>); 3] = [
+        (
+            "grid",
+            true,
+            vec![
+                ("BallAndStick", preset::whole(ball)),
+                ("SpaceFilling", preset::whole(spheres)),
+            ],
+        ),
+        (
+            "superimposed",
+            false,
+            vec![
+                ("BallAndStick", preset::whole(ball)),
+                ("SpaceFilling", preset::whole(spheres)),
+            ],
+        ),
+        (
+            "shared",
+            false,
+            vec![
+                ("Sticks", shared(sticks)),
+                ("BallAndStick", shared(ball)),
+                ("SpaceFilling", shared(spheres)),
+                ("one_atom", one_atom),
+            ],
+        ),
+    ];
+    for (name, spread, variants) in cases {
         let arena = poses(spread);
-        let bonds = guess_bonds(&arena);
-        let mut scene = Scene::new(&gpu.device, &renderer, &arena, &bonds).expect("scene");
+        let mut scene = Scene::new(&gpu.device, &renderer, &arena).expect("scene");
         eprintln!(
             "{name}: {} poses, {} atoms, {} bonds",
             scene.pose_count(),
             scene.atom_count(),
             scene.bond_count()
         );
-        let camera = OrbitCamera::framing(
-            scene.visible_bounds().unwrap(),
-            WIDTH as f32 / HEIGHT as f32,
-        );
-        for representation in [Representation::BallAndStick, Representation::SpaceFilling] {
-            let params = FrameParams::new(camera, representation);
-            group.bench_function(format!("{name}/{representation:?}"), |b| {
+        for (label, layers) in variants {
+            scene.set_layers(&gpu.device, &renderer, &arena, &layers);
+            let camera = OrbitCamera::framing(
+                scene.visible_bounds().unwrap(),
+                WIDTH as f32 / HEIGHT as f32,
+            );
+            let params = FrameParams::new(camera);
+            eprintln!(
+                "{name}/{label}: {} impostors per pass",
+                scene.drawn_impostors()
+            );
+            group.bench_function(format!("{name}/{label}"), |b| {
                 b.iter(|| {
                     target.render(&gpu.device, &gpu.queue, &mut renderer, &mut scene, &params);
                     gpu.wait();

@@ -1,7 +1,7 @@
 //! The frame pipeline and its targets.
 //!
 //! One frame, in passes:
-//! 1. **Sky bake** (only after the scene or representation changed): the
+//! 1. **Sky bake** (only after the scene or its layers changed): the
 //!    scene depth-only from up to 64 sky directions into the scene's
 //!    occlusion maps, a few directions per frame ([`crate::shadow`]).
 //! 2. **Key shadow** (only with [`Lighting::Full`](crate::Lighting::Full),
@@ -24,9 +24,9 @@ use mold_mol::PoseId;
 
 use crate::camera::OrbitCamera;
 use crate::look::{DEFAULT_BACKGROUND, Look, MAX_OCCLUSION_DIRECTIONS, OcclusionQuality, halton};
-use crate::scene::{DrawRun, Scene};
+use crate::scene::{LAYER_UNIFORM_SIZE, LayerRuns, Scene};
 use crate::shadow::{SHADOW_FORMAT, ShadowView, SkyMaps, SkyStamp, SkyUniform};
-use crate::style::{ElementStyle, Representation, element_table};
+use crate::style::{ElementStyle, element_table};
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Atom index + 1 per pixel; 0 is background.
@@ -70,7 +70,7 @@ struct Globals {
     proj: [[f32; 4]; 4],
     inv_proj: [[f32; 4]; 4],
     viewport: [f32; 4],
-    radii: [f32; 4],
+    reserved: [f32; 4],
     selected: [u32; 4],
     highlight: [f32; 4],
 }
@@ -93,21 +93,21 @@ struct ShadingUniform {
     viewport: [f32; 4],
 }
 
-/// Everything about one frame that is not the scene or the targets.
+/// Everything about one frame that is not the scene or the targets. What is
+/// drawn, and in which representation, is the scene's
+/// ([`Scene::set_layers`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameParams {
     pub camera: OrbitCamera,
-    pub representation: Representation,
     /// A global atom index drawn in [`HIGHLIGHT`].
     pub selected: Option<u32>,
     pub look: Look,
 }
 
 impl FrameParams {
-    pub fn new(camera: OrbitCamera, representation: Representation) -> Self {
+    pub fn new(camera: OrbitCamera) -> Self {
         Self {
             camera,
-            representation,
             selected: None,
             look: Look::default(),
         }
@@ -152,8 +152,8 @@ pub struct Renderer {
     shading: wgpu::Buffer,
     shadow_sampler: wgpu::Sampler,
     key_view: wgpu::TextureView,
-    /// What the key map shows: (scene uid, generation, camera, representation).
-    key_stamp: Option<(u64, u64, OrbitCamera, Representation)>,
+    /// What the key map shows: (scene uid, generation, camera).
+    key_stamp: Option<(u64, u64, OrbitCamera)>,
     /// Bound in place of a scene's sky before it has one.
     no_sky_view: wgpu::TextureView,
     no_sky_uniform: wgpu::Buffer,
@@ -268,7 +268,14 @@ impl Renderer {
         });
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene"),
-            entries: &[storage_entry(0), storage_entry(1), storage_entry(2)],
+            entries: &[
+                storage_entry(0),
+                storage_entry(1),
+                storage_entry(2),
+                storage_entry(3),
+                storage_entry(4),
+                uniform_entry(5, LAYER_UNIFORM_SIZE, false),
+            ],
         });
         let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lighting"),
@@ -490,15 +497,7 @@ impl Renderer {
         self.occlusion
     }
 
-    fn write_globals(
-        &self,
-        queue: &wgpu::Queue,
-        slot: u32,
-        view: View,
-        representation: Representation,
-        selected: Option<u32>,
-    ) {
-        let radii = representation.radii();
+    fn write_globals(&self, queue: &wgpu::Queue, slot: u32, view: View, selected: Option<u32>) {
         let globals = Globals {
             view: view.view.to_cols_array_2d(),
             proj: view.proj.to_cols_array_2d(),
@@ -509,12 +508,7 @@ impl Renderer {
                 f32::from(u8::from(view.orthographic)),
                 0.0,
             ],
-            radii: [
-                radii.sphere_scale,
-                radii.sphere_min,
-                radii.stick_radius,
-                0.0,
-            ],
+            reserved: [0.0; 4],
             selected: [selected.map_or(0, |a| a + 1), 0, 0, 0],
             highlight: [HIGHLIGHT[0], HIGHLIGHT[1], HIGHLIGHT[2], 1.0],
         };
@@ -525,30 +519,30 @@ impl Renderer {
         );
     }
 
-    /// Draws the visible runs with one pipeline pair and the globals of
+    /// Draws every layer's runs with one pipeline pair and the globals of
     /// `slot`.
-    fn draw_runs(
+    fn draw_layers(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        scene: &Scene,
-        runs: &[DrawRun],
+        layers: &[LayerRuns<'_>],
         slot: u32,
         (spheres, sticks): (&wgpu::RenderPipeline, &wgpu::RenderPipeline),
-        representation: Representation,
     ) {
         pass.set_bind_group(0, &self.globals_group, &[slot * SLOT as u32]);
-        pass.set_bind_group(1, &scene.bind_group, &[]);
-        pass.set_pipeline(spheres);
-        for run in runs {
-            if !run.atoms.is_empty() {
-                pass.draw(0..4, run.atoms.clone());
+        for layer in layers.iter().filter(|l| !l.runs.is_empty()) {
+            pass.set_bind_group(1, &layer.layer.bind_group, &[]);
+            pass.set_pipeline(spheres);
+            for run in &layer.runs {
+                if !run.atoms.is_empty() {
+                    pass.draw(0..4, run.atoms.clone());
+                }
             }
-        }
-        if representation.draws_sticks() {
-            pass.set_pipeline(sticks);
-            for run in runs {
-                if !run.bonds.is_empty() {
-                    pass.draw(0..4, run.bonds.clone());
+            if layer.layer.representation().draws_sticks() {
+                pass.set_pipeline(sticks);
+                for run in &layer.runs {
+                    if !run.sticks.is_empty() {
+                        pass.draw(0..4, run.sticks.clone());
+                    }
                 }
             }
         }
@@ -559,10 +553,8 @@ impl Renderer {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        scene: &Scene,
-        runs: &[DrawRun],
+        layers: &[LayerRuns<'_>],
         slot: u32,
-        representation: Representation,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("shadow"),
@@ -579,13 +571,11 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        self.draw_runs(
+        self.draw_layers(
             &mut pass,
-            scene,
-            runs,
+            layers,
             slot,
             (&self.sphere_depth, &self.stick_depth),
-            representation,
         );
     }
 
@@ -597,15 +587,12 @@ impl Renderer {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         scene: &mut Scene,
-        runs: &[DrawRun],
-        representation: Representation,
     ) -> u32 {
         let Some(bounds) = scene.visible_bounds() else {
             return 0;
         };
         let stamp = SkyStamp {
             generation: scene.generation,
-            representation,
         };
         let quality = self.occlusion;
         let mut sky = match scene.sky.take() {
@@ -615,26 +602,22 @@ impl Renderer {
         if sky.stamp != Some(stamp) {
             sky.restart(queue, bounds, stamp);
         }
-        let budget = (BAKE_ATOMS_PER_FRAME / scene.visible_atom_count().max(1)).max(1);
+        let budget = (BAKE_ATOMS_PER_FRAME / scene.drawn_impostors().max(1)).max(1);
         let end = (sky.baked + budget).min(quality.directions);
         let size = quality.map_size as f32;
-        for i in sky.baked..end {
-            let shadow = &sky.views[i as usize];
-            let view = View {
-                view: shadow.view,
-                proj: shadow.proj,
-                size: (size, size),
-                orthographic: true,
-            };
-            self.write_globals(queue, slot_sky(i), view, representation, None);
-            self.shadow_pass(
-                encoder,
-                &sky.layer_views[i as usize],
-                scene,
-                runs,
-                slot_sky(i),
-                representation,
-            );
+        {
+            let layers = scene.layer_runs();
+            for i in sky.baked..end {
+                let shadow = &sky.views[i as usize];
+                let view = View {
+                    view: shadow.view,
+                    proj: shadow.proj,
+                    size: (size, size),
+                    orthographic: true,
+                };
+                self.write_globals(queue, slot_sky(i), view, None);
+                self.shadow_pass(encoder, &sky.layer_views[i as usize], &layers, slot_sky(i));
+            }
         }
         sky.baked = end;
         scene.sky = Some(sky);
@@ -648,7 +631,6 @@ impl Renderer {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         scene: &Scene,
-        runs: &[DrawRun],
         params: &FrameParams,
     ) -> Option<ShadowView> {
         let bounds = scene.visible_bounds()?;
@@ -659,7 +641,7 @@ impl Renderer {
             .transform_vector3(KEY_DIR.normalize())
             .normalize();
         let shadow = ShadowView::new(world_dir, bounds, KEY_MAP_SIZE);
-        let stamp = (scene.uid, scene.generation, camera, params.representation);
+        let stamp = (scene.uid, scene.generation, camera);
         if self.key_stamp != Some(stamp) {
             let size = KEY_MAP_SIZE as f32;
             let view = View {
@@ -668,15 +650,8 @@ impl Renderer {
                 size: (size, size),
                 orthographic: true,
             };
-            self.write_globals(queue, SLOT_KEY, view, params.representation, None);
-            self.shadow_pass(
-                encoder,
-                &self.key_view,
-                scene,
-                runs,
-                SLOT_KEY,
-                params.representation,
-            );
+            self.write_globals(queue, SLOT_KEY, view, None);
+            self.shadow_pass(encoder, &self.key_view, &scene.layer_runs(), SLOT_KEY);
             self.key_stamp = Some(stamp);
         }
         Some(shadow)
@@ -701,16 +676,15 @@ impl Renderer {
     ) {
         let look = params.look;
         let terms = look.lighting.terms();
-        let runs = scene.draw_runs();
 
         // 1, 2: what is baked from the scene.
         let sky_baked = if look.lighting.uses_occlusion() {
-            self.bake_sky(device, queue, encoder, scene, &runs, params.representation)
+            self.bake_sky(device, queue, encoder, scene)
         } else {
             0
         };
         let key = if look.lighting.casts_shadows() {
-            self.update_key_shadow(queue, encoder, scene, &runs, params)
+            self.update_key_shadow(queue, encoder, scene, params)
         } else {
             None
         };
@@ -752,13 +726,7 @@ impl Renderer {
             size: (width, height),
             orthographic: camera.orthographic,
         };
-        self.write_globals(
-            queue,
-            SLOT_VIEW,
-            main_view,
-            params.representation,
-            params.selected,
-        );
+        self.write_globals(queue, SLOT_VIEW, main_view, params.selected);
         {
             let clear = |view| {
                 Some(wgpu::RenderPassColorAttachment {
@@ -791,13 +759,11 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.draw_runs(
+            self.draw_layers(
                 &mut pass,
-                scene,
-                &runs,
+                &scene.layer_runs(),
                 SLOT_VIEW,
                 (&self.spheres, &self.sticks),
-                params.representation,
             );
         }
 

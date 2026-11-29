@@ -14,7 +14,7 @@
 //! orbits, middle-drag pans, the wheel zooms; right-click opens a menu.
 //!
 //! `--self-test` drives the same paths without a mouse and exits non-zero if
-//! a check fails: overlay menu over the viewport, representations, UI-thread
+//! a check fails: overlay menu over the viewport, layer presets, UI-thread
 //! stalls while the render thread is slow, ten synthetic clicks, hide/show.
 
 #[cfg(not(windows))]
@@ -39,7 +39,7 @@ mod app {
     use gpui_kit::*;
     use mold_mol::{Arena, PoseId};
     use mold_render::host::{Event, Msg, PickReport, RenderHost, Stats};
-    use mold_render::{Look, Representation, guess_bonds};
+    use mold_render::{Layer, Look, Representation, preset};
 
     /// A toolbar label and the preset it stands for.
     type NamedLook = (&'static str, fn() -> Look);
@@ -51,6 +51,22 @@ mod app {
         ("Illustrative", Look::illustrative),
         ("Simple", Look::simple),
     ];
+
+    /// A toolbar label and the layers it stands for.
+    type NamedPreset = (&'static str, fn() -> Vec<Layer>);
+
+    /// The layer presets the toolbar offers.
+    const PRESETS: [NamedPreset; 5] = [
+        ("Complex", preset::complex),
+        ("Shared receptor", || preset::shared_receptor(PoseId(0))),
+        ("Spheres", || preset::whole(Representation::SpaceFilling)),
+        ("Ball & stick", || {
+            preset::whole(Representation::BallAndStick)
+        }),
+        ("Sticks", || preset::whole(Representation::Sticks)),
+    ];
+    /// Index of the space-filling preset, which the pick self-test uses.
+    const SPHERES: usize = 2;
     use mold_ui_viewport::backend::{native_backend, wgpu_backends};
     use mold_ui_viewport::element::{Viewport, ViewportElement};
 
@@ -132,8 +148,10 @@ mod app {
         viewport: Option<Rc<Viewport>>,
         host: Rc<RenderHost>,
         arena: Arc<Arena>,
-        bonds: usize,
-        representation: Representation,
+        /// From the render thread once the scene is up.
+        bonds: u32,
+        /// Index into `PRESETS`.
+        preset: usize,
         /// Index into `LOOKS`.
         look: usize,
         orthographic: bool,
@@ -171,19 +189,14 @@ mod app {
                 }
             };
             println!("viewport adapter: {}", host.adapter);
-            let started = Instant::now();
-            let bonds = guess_bonds(&arena);
             println!(
-                "{} atoms in {} poses, {} bonds guessed in {:.0} ms",
+                "{} atoms in {} poses",
                 arena.atom_count(),
                 arena.pose_count(),
-                bonds.len(),
-                started.elapsed().as_secs_f32() * 1000.0
             );
-            let bond_count = bonds.len();
+            host.send(Msg::SetLayers(PRESETS[0].1()));
             host.send(Msg::LoadScene {
                 arena: arena.clone(),
-                bonds,
             });
             let backend = native_backend().expect("this platform has a viewport backend");
             let (viewport, failure) = match Viewport::new(window, backend.as_ref(), &host) {
@@ -204,8 +217,8 @@ mod app {
                     viewport,
                     host,
                     arena,
-                    bonds: bond_count,
-                    representation: Representation::default(),
+                    bonds: 0,
+                    preset: 0,
                     look: 0,
                     orthographic: false,
                     shown_pose: None,
@@ -242,9 +255,9 @@ mod app {
             cx.notify();
         }
 
-        fn set_representation(&mut self, representation: Representation, cx: &mut Context<Self>) {
-            self.representation = representation;
-            self.send(Msg::SetRepresentation(representation));
+        fn set_preset(&mut self, preset: usize, cx: &mut Context<Self>) {
+            self.preset = preset;
+            self.send(Msg::SetLayers(PRESETS[preset].1()));
             cx.notify();
         }
 
@@ -310,7 +323,10 @@ mod app {
                     atoms,
                     bonds,
                     poses,
-                } => println!("scene on the GPU: {atoms} atoms, {bonds} bonds, {poses} poses"),
+                } => {
+                    println!("scene on the GPU: {atoms} atoms, {bonds} bonds, {poses} poses");
+                    self.bonds = bonds;
+                }
                 Event::Picked(report) => {
                     match (self.describe(&report), report.click_to_present_ms) {
                         (Some(what), Some(ms)) => {
@@ -380,7 +396,7 @@ mod app {
                     "{} atoms · {} bonds · {poses} · {}",
                     self.arena.atom_count(),
                     self.bonds,
-                    self.representation.label()
+                    PRESETS[self.preset].0
                 ))
                 .child(format!(
                     "{} · {}x{}",
@@ -504,19 +520,15 @@ mod app {
                             ))
                     },
                 ));
-            for (id, representation) in [
-                ("rep-spheres", Representation::SpaceFilling),
-                ("rep-ball", Representation::BallAndStick),
-                ("rep-sticks", Representation::Sticks),
-            ] {
-                let button = Button::new(id).label(representation.label());
-                let button = if self.representation == representation {
+            for (index, (label, _)) in PRESETS.iter().enumerate() {
+                let button = Button::new(("preset", index)).label(*label);
+                let button = if self.preset == index {
                     button.primary()
                 } else {
                     button
                 };
                 toolbar = toolbar.child(button.on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_representation(representation, cx);
+                    this.set_preset(index, cx);
                 })));
             }
             let poses_label = match self.shown_pose {
@@ -697,11 +709,11 @@ mod app {
             .ok();
             wait(3000).await;
 
-            for representation in Representation::ALL {
-                phase(&format!("representation-{representation:?}"));
+            for (index, (label, _)) in PRESETS.iter().enumerate() {
+                phase(&format!("layers-{label}"));
                 this.update(cx, |this, cx| {
                     this.context_menu = None;
-                    this.set_representation(representation, cx);
+                    this.set_preset(index, cx);
                 })
                 .ok();
                 wait(1500).await;
@@ -725,7 +737,7 @@ mod app {
                 }
                 this.send(Msg::SetFrameDelay(Duration::ZERO));
                 this.send(Msg::SetSpin(false));
-                this.set_representation(Representation::SpaceFilling, cx);
+                this.set_preset(SPHERES, cx);
             })
             .ok();
             wait(500).await;

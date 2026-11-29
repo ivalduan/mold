@@ -6,7 +6,9 @@
 //! - [`Gpu`]: device + queue, created headless or from an instance.
 //! - [`OrbitCamera`]: orbit / pan / zoom, fit to bounds, re-aim on a point.
 //! - [`Scene`]: an [`Arena`](mold_mol::Arena) on the GPU (positions as-is),
-//!   bonds as atom index pairs, per-pose visibility as draw ranges.
+//!   drawn as [`layer`]s: atom sets (polymer, ligand, pocket, …) in some
+//!   poses, each in a representation and colour scheme; per-pose visibility
+//!   as draw ranges; a shared receptor drawn once under many poses.
 //! - [`Renderer`]: sphere and stick impostors (two triangles each, ray-cast
 //!   per fragment, exact depth) into a G-buffer, then lit with baked
 //!   ambient occlusion, shadows, silhouettes and depth cueing, and
@@ -24,6 +26,7 @@ mod camera;
 mod gpu;
 pub mod hash;
 pub mod host;
+pub mod layer;
 mod look;
 pub mod ray;
 mod renderer;
@@ -34,10 +37,14 @@ mod style;
 pub use bonds::{BOND_TOLERANCE, MIN_BOND_LENGTH, guess_bonds, guess_bonds_in};
 pub use camera::{BoundingSphere, OrbitCamera, Ray};
 pub use gpu::{Gpu, GpuError};
+pub use layer::{AtomClass, AtomSet, ColorScheme, Layer, PoseScope, Style, classify, preset};
 pub use look::{DEFAULT_BACKGROUND, Lighting, Look, MAX_OCCLUSION_DIRECTIONS, OcclusionQuality};
 pub use renderer::{
     DEFAULT_CLEAR, DEPTH_FORMAT, FrameParams, FrameTargets, HIGHLIGHT, ID_FORMAT, Image,
     OFFSCREEN_FORMAT, OffscreenTarget, Pick, Renderer, pick,
 };
-pub use scene::{DrawRun, Scene, SceneError};
-pub use style::{Radii, Representation, STICK_RADIUS, covalent_radius, element_color, vdw_radius};
+pub use scene::{Scene, SceneError};
+pub use style::{
+    B_FACTOR_RAMP, CHAIN_PALETTE, LIGAND_CARBON, PLDDT_PALETTE, Radii, Representation,
+    STICK_RADIUS, covalent_radius, element_color, element_srgb, srgb_hex_to_linear, vdw_radius,
+};

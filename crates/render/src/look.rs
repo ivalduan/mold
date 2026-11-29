@@ -1,6 +1,6 @@
 //! How a frame is lit and finished: the lighting model, ambient occlusion,
 //! silhouettes, depth cueing and the background. Independent of the scene
-//! and of the representation; changing it re-uploads nothing per atom.
+//! and of its layers; changing it re-uploads nothing per atom.
 //!
 //! The presets follow what structural-biology figures use: a soft,
 //! occlusion-dominated light that shows the shape of a surface, a
@@ -104,7 +104,7 @@ pub(crate) struct LightTerms {
 }
 
 /// Everything about how a frame looks that is not the camera, the scene or
-/// the representation.
+/// what the scene draws (its layers).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub lighting: Lighting,
@@ -178,7 +178,7 @@ impl Look {
 }
 
 /// Ambient occlusion quality: how many sky directions are baked into shadow
-/// maps, and their resolution. Baked once per scene and representation
+/// maps, and their resolution. Baked once per scene and its layers
 /// (not per view), a few directions per frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OcclusionQuality {

@@ -7,8 +7,8 @@ use glam::Vec3;
 use mold_mol::{Arena, PoseId};
 use mold_render::ray::{cast_sticks, ray_sphere};
 use mold_render::{
-    FrameParams, Gpu, OFFSCREEN_FORMAT, OffscreenTarget, OrbitCamera, Pick, Renderer,
-    Representation, Scene, guess_bonds, pick,
+    AtomClass, FrameParams, Gpu, OFFSCREEN_FORMAT, OffscreenTarget, OrbitCamera, Pick, Renderer,
+    Representation, Scene, classify, guess_bonds, pick, preset,
 };
 
 const WIDTH: u32 = 480;
@@ -31,8 +31,14 @@ impl Setup {
         }
     }
 
-    fn scene(&self, arena: &Arena) -> Scene {
-        Scene::new(&self.gpu.device, &self.renderer, arena, &guess_bonds(arena)).expect("scene")
+    fn scene(&self, arena: &Arena, representation: Representation) -> Scene {
+        Scene::with_layers(
+            &self.gpu.device,
+            &self.renderer,
+            arena,
+            &preset::whole(representation),
+        )
+        .expect("scene")
     }
 
     fn render(&mut self, scene: &mut Scene, params: &FrameParams) {
@@ -122,7 +128,8 @@ fn pick_agrees_with_cpu_ray_cast(test: &str, orthographic: bool) {
     };
     let mut setup = Setup::new(gpu);
     let arena = common::reference_arena();
-    let mut scene = setup.scene(&arena);
+    let representation = Representation::SpaceFilling;
+    let mut scene = setup.scene(&arena, representation);
     let mut camera = OrbitCamera {
         orthographic,
         ..OrbitCamera::default()
@@ -131,8 +138,7 @@ fn pick_agrees_with_cpu_ray_cast(test: &str, orthographic: bool) {
         scene.visible_bounds().unwrap(),
         WIDTH as f32 / HEIGHT as f32,
     );
-    let representation = Representation::SpaceFilling;
-    setup.render(&mut scene, &FrameParams::new(camera, representation));
+    setup.render(&mut scene, &FrameParams::new(camera));
 
     let (mut checked, mut hits, mut mismatches) = (0, 0, Vec::new());
     for y in (3..HEIGHT).step_by(12) {
@@ -187,13 +193,13 @@ fn pick_returns_pose_and_atom_and_respects_visibility() {
     common::copy_pose(&source, PoseId(0), &mut arena, "right", |p| {
         [p[0] + 70.0, p[1], p[2]]
     });
-    let mut scene = setup.scene(&arena);
+    let representation = Representation::SpaceFilling;
+    let mut scene = setup.scene(&arena, representation);
     let camera = OrbitCamera::framing(
         scene.visible_bounds().unwrap(),
         WIDTH as f32 / HEIGHT as f32,
     );
-    let representation = Representation::SpaceFilling;
-    let params = FrameParams::new(camera, representation);
+    let params = FrameParams::new(camera);
     setup.render(&mut scene, &params);
 
     // Known atom: the first atom of pose 1 (in pose order) whose projected
@@ -237,7 +243,7 @@ fn pick_returns_pose_and_atom_and_respects_visibility() {
 }
 
 /// Sticks: over a grid of pixels, the GPU id buffer agrees with an exact CPU
-/// ray cast against the joints and the bond cylinders (each half carrying its
+/// ray cast against the joints and the bond capsules (each half carrying its
 /// atom's id).
 #[test]
 fn sticks_pick_agrees_with_cpu_ray_cast() {
@@ -246,8 +252,12 @@ fn sticks_pick_agrees_with_cpu_ray_cast() {
     };
     let mut setup = Setup::new(gpu);
     let arena = common::reference_arena();
-    let mut scene = setup.scene(&arena);
+    let representation = Representation::Sticks;
+    let mut scene = setup.scene(&arena, representation);
+    // The fixture is an mmCIF: no bonds in the arena, so the scene guesses
+    // the same ones.
     let bonds = guess_bonds(&arena);
+    assert_eq!(scene.bond_count() as usize, bonds.len());
     let mut camera = OrbitCamera::framing(
         scene.visible_bounds().unwrap(),
         WIDTH as f32 / HEIGHT as f32,
@@ -255,8 +265,7 @@ fn sticks_pick_agrees_with_cpu_ray_cast() {
     // Close enough that sticks are several pixels wide, so most samples are
     // inside a stick rather than on its edge.
     camera.distance *= 0.3;
-    let representation = Representation::Sticks;
-    setup.render(&mut scene, &FrameParams::new(camera, representation));
+    setup.render(&mut scene, &FrameParams::new(camera));
     let (mut checked, mut hits, mut mismatches) = (0, 0, Vec::new());
     for y in (1..HEIGHT).step_by(5) {
         for x in (2..WIDTH).step_by(5) {
@@ -293,4 +302,98 @@ fn sticks_pick_agrees_with_cpu_ray_cast() {
         mismatches.len(),
         mismatches.join("\n")
     );
+}
+
+/// Every pixel of a grid, picked.
+fn pick_grid(setup: &Setup, scene: &Scene, step: usize) -> Vec<((u32, u32), Option<Pick>)> {
+    let mut picks = Vec::new();
+    for y in (3..HEIGHT).step_by(step) {
+        for x in (5..WIDTH).step_by(step) {
+            picks.push(((x, y), setup.pick(scene, x as f32 + 0.5, y as f32 + 0.5)));
+        }
+    }
+    picks
+}
+
+/// A shared receptor under two superimposed complexes: the receptor of pose 0
+/// is drawn once, pose 1's receptor not at all, and every pose's ligand on
+/// top. A ligand atom picks its own pose; hiding pose 0 removes its ligand
+/// but not the receptor.
+#[test]
+fn a_shared_receptor_is_drawn_once_and_ligands_pick_their_pose() {
+    let Some(gpu) =
+        common::gpu_or_skip("a_shared_receptor_is_drawn_once_and_ligands_pick_their_pose")
+    else {
+        return;
+    };
+    let mut setup = Setup::new(gpu);
+    let source = common::reference_arena();
+    let mut arena = Arena::new();
+    common::copy_pose(&source, PoseId(0), &mut arena, "first", |p| p);
+    common::copy_pose(&source, PoseId(0), &mut arena, "second", |p| p);
+    // The second complex: the same receptor, its ligand moved 3 Å.
+    let classes = classify(&arena);
+    let pose1 = arena.pose(PoseId(1)).unwrap().atoms.clone();
+    for (i, p) in arena
+        .pose_positions_mut(PoseId(1))
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        if classes[pose1.start + i] == AtomClass::Ligand {
+            p[0] += 3.0;
+        }
+    }
+    let is_ligand = |atom: u32| classes[atom as usize] == AtomClass::Ligand;
+    let in_pose1 = |atom: u32| pose1.contains(&(atom as usize));
+
+    let mut scene = Scene::with_layers(
+        &setup.gpu.device,
+        &setup.renderer,
+        &arena,
+        &preset::shared_receptor(PoseId(0)),
+    )
+    .expect("scene");
+    let camera = OrbitCamera::framing(
+        scene.visible_bounds().unwrap(),
+        WIDTH as f32 / HEIGHT as f32,
+    );
+    let params = FrameParams::new(camera);
+    setup.render(&mut scene, &params);
+    let before = pick_grid(&setup, &scene, 3);
+
+    // Every hit maps to its own pose; pose 1 shows only its ligand.
+    let mut ligand1_hits = 0;
+    for &(pixel, hit) in &before {
+        let Some(hit) = hit else { continue };
+        assert_eq!(scene.pose_of_atom(hit.atom), Some(hit.pose));
+        if in_pose1(hit.atom) {
+            assert!(is_ligand(hit.atom), "pose 1's receptor drawn at {pixel:?}");
+            assert_eq!(hit.pose, PoseId(1));
+            ligand1_hits += 1;
+        }
+    }
+    assert!(ligand1_hits > 0, "pose 1's ligand is not on screen");
+
+    // Hide pose 0: its ligand goes, the shared receptor stays (every pixel
+    // that showed the receptor still does).
+    scene.show_only(Some(PoseId(1)));
+    setup.render(&mut scene, &params);
+    let after = pick_grid(&setup, &scene, 3);
+    let mut receptor_pixels = 0;
+    for (&(pixel, was), &(_, now)) in before.iter().zip(&after) {
+        if let Some(now) = now {
+            assert!(
+                in_pose1(now.atom) || !is_ligand(now.atom),
+                "hidden pose 0's ligand still drawn at {pixel:?}"
+            );
+        }
+        if let Some(was) = was
+            && !is_ligand(was.atom)
+        {
+            receptor_pixels += 1;
+            assert_eq!(now, Some(was), "the shared receptor changed at {pixel:?}");
+        }
+    }
+    assert!(receptor_pixels > 300, "{receptor_pixels} receptor pixels");
 }
