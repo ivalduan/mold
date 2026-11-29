@@ -3,12 +3,21 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mold_mol::{Arena, PoseId};
 use wgpu::util::DeviceExt as _;
 
 use crate::camera::BoundingSphere;
 use crate::renderer::Renderer;
+use crate::shadow::SkyMaps;
+
+/// Distinguishes scenes in the renderer's caches.
+static NEXT_SCENE: AtomicU64 = AtomicU64::new(1);
+
+/// Added to the bounds of atom centres: about the largest van der Waals
+/// radius drawn.
+pub(crate) const BOUNDS_PAD: f32 = 2.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SceneError {
@@ -41,7 +50,8 @@ impl fmt::Display for SceneError {
 impl std::error::Error for SceneError {}
 
 /// One arena's atoms and bonds on the GPU. Holds no CPU copy of coordinates:
-/// they live in the arena only.
+/// they live in the arena only (per-pose bounding spheres are kept, for
+/// framing and for the shadow cameras).
 #[derive(Debug)]
 pub struct Scene {
     positions: wgpu::Buffer,
@@ -51,7 +61,16 @@ pub struct Scene {
     /// Per pose: its atoms, and its bonds (indices into the sorted bonds).
     pose_atoms: Vec<Range<u32>>,
     pose_bonds: Vec<Range<u32>>,
+    /// Per pose: the sphere around its atom centres (no padding).
+    pose_bounds: Vec<Option<BoundingSphere>>,
     visible: Vec<bool>,
+    /// Unique per scene, for the renderer's caches.
+    pub(crate) uid: u64,
+    /// Bumped by every change to what is drawn or where (visibility,
+    /// positions): anything baked from the scene is stale after it.
+    pub(crate) generation: u64,
+    /// Ambient occlusion baked for this scene (the renderer fills it).
+    pub(crate) sky: Option<SkyMaps>,
 }
 
 impl Scene {
@@ -151,8 +170,12 @@ impl Scene {
             atom_count: atoms as u32,
             bond_count: sorted.len() as u32,
             visible: vec![true; pose_atoms.len()],
+            pose_bounds: pose_bounds(arena, &pose_atoms),
             pose_atoms,
             pose_bonds,
+            uid: NEXT_SCENE.fetch_add(1, Ordering::Relaxed),
+            generation: 0,
+            sky: None,
         })
     }
 
@@ -171,7 +194,7 @@ impl Scene {
     /// Re-uploads the coordinates after an in-place change in the arena
     /// (e.g. superposition). The topology must be the one this scene was
     /// built from.
-    pub fn update_positions(&self, queue: &wgpu::Queue, arena: &Arena) {
+    pub fn update_positions(&mut self, queue: &wgpu::Queue, arena: &Arena) {
         assert_eq!(arena.atom_count(), self.atom_count as usize, "same arena");
         if self.atom_count > 0 {
             queue.write_buffer(
@@ -180,6 +203,14 @@ impl Scene {
                 bytemuck::cast_slice(arena.positions_flat()),
             );
         }
+        self.pose_bounds = pose_bounds(arena, &self.pose_atoms);
+        self.generation += 1;
+    }
+
+    /// Bumped by every change that invalidates what was baked from the
+    /// scene (visibility, positions).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn is_visible(&self, pose: PoseId) -> bool {
@@ -188,15 +219,24 @@ impl Scene {
 
     /// Shows or hides one pose. Unknown poses are ignored.
     pub fn set_visible(&mut self, pose: PoseId, visible: bool) {
-        if let Some(v) = self.visible.get_mut(pose.0 as usize) {
+        if let Some(v) = self.visible.get_mut(pose.0 as usize)
+            && *v != visible
+        {
             *v = visible;
+            self.generation += 1;
         }
     }
 
     /// Shows every pose (`None`) or exactly one.
     pub fn show_only(&mut self, pose: Option<PoseId>) {
+        let mut changed = false;
         for (i, v) in self.visible.iter_mut().enumerate() {
-            *v = pose.is_none_or(|p| p.0 as usize == i);
+            let shown = pose.is_none_or(|p| p.0 as usize == i);
+            changed |= *v != shown;
+            *v = shown;
+        }
+        if changed {
+            self.generation += 1;
         }
     }
 
@@ -211,22 +251,32 @@ impl Scene {
         draw_runs(&self.visible, &self.pose_atoms, &self.pose_bonds)
     }
 
-    /// Bounds of the visible poses' atoms, padded by the largest van der
-    /// Waals radius. `None` if nothing is visible.
-    pub fn visible_bounds(&self, arena: &Arena) -> Option<BoundingSphere> {
-        let positions = arena.positions();
+    /// Bounds of the visible poses' atoms, padded by about the largest van
+    /// der Waals radius. `None` if nothing is visible. Merged from per-pose
+    /// spheres, so it needs no coordinates.
+    pub fn visible_bounds(&self) -> Option<BoundingSphere> {
         let mut sphere: Option<BoundingSphere> = None;
-        for run in self.draw_runs() {
-            let run_positions = &positions[run.atoms.start as usize..run.atoms.end as usize];
-            let Some(next) = BoundingSphere::from_points(run_positions, 2.0) else {
-                continue;
-            };
+        for (bounds, _) in self
+            .pose_bounds
+            .iter()
+            .zip(&self.visible)
+            .filter(|(_, shown)| **shown)
+        {
+            let Some(next) = *bounds else { continue };
             sphere = Some(match sphere {
                 None => next,
                 Some(s) => merge(s, next),
             });
         }
-        sphere
+        sphere.map(|s| BoundingSphere {
+            center: s.center,
+            radius: s.radius + BOUNDS_PAD,
+        })
+    }
+
+    /// How many atoms the visible poses hold.
+    pub fn visible_atom_count(&self) -> u32 {
+        self.draw_runs().iter().map(|r| r.atoms.len() as u32).sum()
     }
 }
 
@@ -254,6 +304,14 @@ fn draw_runs(visible: &[bool], atoms: &[Range<u32>], bonds: &[Range<u32>]) -> Ve
         previous_visible = shown;
     }
     runs
+}
+
+fn pose_bounds(arena: &Arena, poses: &[Range<u32>]) -> Vec<Option<BoundingSphere>> {
+    let positions = arena.positions();
+    poses
+        .iter()
+        .map(|r| BoundingSphere::from_points(&positions[r.start as usize..r.end as usize], 0.0))
+        .collect()
 }
 
 fn pose_index(poses: &[Range<u32>], atom: u32) -> Option<usize> {

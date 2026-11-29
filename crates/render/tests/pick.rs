@@ -35,11 +35,11 @@ impl Setup {
         Scene::new(&self.gpu.device, &self.renderer, arena, &guess_bonds(arena)).expect("scene")
     }
 
-    fn render(&self, scene: &Scene, params: &FrameParams) {
+    fn render(&mut self, scene: &mut Scene, params: &FrameParams) {
         self.target.render(
             &self.gpu.device,
             &self.gpu.queue,
-            &self.renderer,
+            &mut self.renderer,
             scene,
             params,
         );
@@ -106,18 +106,33 @@ fn oracle(
 /// same atom where it hits.
 #[test]
 fn gpu_pick_agrees_with_cpu_ray_cast() {
-    let Some(gpu) = common::gpu_or_skip("gpu_pick_agrees_with_cpu_ray_cast") else {
+    pick_agrees_with_cpu_ray_cast("gpu_pick_agrees_with_cpu_ray_cast", false);
+}
+
+/// The same with a parallel projection: rays start on the near plane and
+/// share one direction.
+#[test]
+fn orthographic_pick_agrees_with_cpu_ray_cast() {
+    pick_agrees_with_cpu_ray_cast("orthographic_pick_agrees_with_cpu_ray_cast", true);
+}
+
+fn pick_agrees_with_cpu_ray_cast(test: &str, orthographic: bool) {
+    let Some(gpu) = common::gpu_or_skip(test) else {
         return;
     };
-    let setup = Setup::new(gpu);
+    let mut setup = Setup::new(gpu);
     let arena = common::reference_arena();
-    let scene = setup.scene(&arena);
-    let camera = OrbitCamera::framing(
-        scene.visible_bounds(&arena).unwrap(),
+    let mut scene = setup.scene(&arena);
+    let mut camera = OrbitCamera {
+        orthographic,
+        ..OrbitCamera::default()
+    };
+    camera.fit(
+        scene.visible_bounds().unwrap(),
         WIDTH as f32 / HEIGHT as f32,
     );
     let representation = Representation::SpaceFilling;
-    setup.render(&scene, &FrameParams::new(camera, representation));
+    setup.render(&mut scene, &FrameParams::new(camera, representation));
 
     let (mut checked, mut hits, mut mismatches) = (0, 0, Vec::new());
     for y in (3..HEIGHT).step_by(12) {
@@ -165,7 +180,7 @@ fn pick_returns_pose_and_atom_and_respects_visibility() {
     else {
         return;
     };
-    let setup = Setup::new(gpu);
+    let mut setup = Setup::new(gpu);
     let source = common::reference_arena();
     let mut arena = Arena::new();
     common::copy_pose(&source, PoseId(0), &mut arena, "left", |p| p);
@@ -174,12 +189,12 @@ fn pick_returns_pose_and_atom_and_respects_visibility() {
     });
     let mut scene = setup.scene(&arena);
     let camera = OrbitCamera::framing(
-        scene.visible_bounds(&arena).unwrap(),
+        scene.visible_bounds().unwrap(),
         WIDTH as f32 / HEIGHT as f32,
     );
     let representation = Representation::SpaceFilling;
     let params = FrameParams::new(camera, representation);
-    setup.render(&scene, &params);
+    setup.render(&mut scene, &params);
 
     // Known atom: the first atom of pose 1 (in pose order) whose projected
     // centre the CPU says is unambiguously itself.
@@ -210,7 +225,7 @@ fn pick_returns_pose_and_atom_and_respects_visibility() {
     );
 
     scene.show_only(Some(PoseId(0)));
-    setup.render(&scene, &params);
+    setup.render(&mut scene, &params);
     let hidden = setup.pick(&scene, x, y);
     assert!(
         hidden.is_none_or(|p| p.pose == PoseId(0)),
@@ -229,19 +244,19 @@ fn sticks_pick_agrees_with_cpu_ray_cast() {
     let Some(gpu) = common::gpu_or_skip("sticks_pick_agrees_with_cpu_ray_cast") else {
         return;
     };
-    let setup = Setup::new(gpu);
+    let mut setup = Setup::new(gpu);
     let arena = common::reference_arena();
-    let scene = setup.scene(&arena);
+    let mut scene = setup.scene(&arena);
     let bonds = guess_bonds(&arena);
     let mut camera = OrbitCamera::framing(
-        scene.visible_bounds(&arena).unwrap(),
+        scene.visible_bounds().unwrap(),
         WIDTH as f32 / HEIGHT as f32,
     );
     // Close enough that sticks are several pixels wide, so most samples are
     // inside a stick rather than on its edge.
     camera.distance *= 0.3;
     let representation = Representation::Sticks;
-    setup.render(&scene, &FrameParams::new(camera, representation));
+    setup.render(&mut scene, &FrameParams::new(camera, representation));
     let (mut checked, mut hits, mut mismatches) = (0, 0, Vec::new());
     for y in (1..HEIGHT).step_by(5) {
         for x in (2..WIDTH).step_by(5) {

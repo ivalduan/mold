@@ -39,7 +39,18 @@ mod app {
     use gpui_kit::*;
     use mold_mol::{Arena, PoseId};
     use mold_render::host::{Event, Msg, PickReport, RenderHost, Stats};
-    use mold_render::{Representation, guess_bonds};
+    use mold_render::{Look, Representation, guess_bonds};
+
+    /// A toolbar label and the preset it stands for.
+    type NamedLook = (&'static str, fn() -> Look);
+
+    /// The looks the toolbar cycles through.
+    const LOOKS: [NamedLook; 4] = [
+        ("Soft", Look::default),
+        ("Figure", Look::figure),
+        ("Illustrative", Look::illustrative),
+        ("Simple", Look::simple),
+    ];
     use mold_ui_viewport::backend::{native_backend, wgpu_backends};
     use mold_ui_viewport::element::{Viewport, ViewportElement};
 
@@ -123,6 +134,9 @@ mod app {
         arena: Arc<Arena>,
         bonds: usize,
         representation: Representation,
+        /// Index into `LOOKS`.
+        look: usize,
+        orthographic: bool,
         /// `None`: all poses.
         shown_pose: Option<PoseId>,
         failure: Option<String>,
@@ -192,6 +206,8 @@ mod app {
                     arena,
                     bonds: bond_count,
                     representation: Representation::default(),
+                    look: 0,
+                    orthographic: false,
                     shown_pose: None,
                     failure,
                     stats: Stats::default(),
@@ -229,6 +245,18 @@ mod app {
         fn set_representation(&mut self, representation: Representation, cx: &mut Context<Self>) {
             self.representation = representation;
             self.send(Msg::SetRepresentation(representation));
+            cx.notify();
+        }
+
+        fn next_look(&mut self, cx: &mut Context<Self>) {
+            self.look = (self.look + 1) % LOOKS.len();
+            self.send(Msg::SetLook(LOOKS[self.look].1()));
+            cx.notify();
+        }
+
+        fn toggle_projection(&mut self, cx: &mut Context<Self>) {
+            self.orthographic = !self.orthographic;
+            self.send(Msg::SetOrthographic(self.orthographic));
             cx.notify();
         }
 
@@ -501,6 +529,20 @@ mod app {
                         Button::new("poses")
                             .label(poses_label)
                             .on_click(cx.listener(|this, _, _, cx| this.next_pose(cx))),
+                    )
+                    .child(
+                        Button::new("look")
+                            .label(format!("Look: {}", LOOKS[self.look].0))
+                            .on_click(cx.listener(|this, _, _, cx| this.next_look(cx))),
+                    )
+                    .child(
+                        Button::new("projection")
+                            .label(if self.orthographic {
+                                "Orthographic"
+                            } else {
+                                "Perspective"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_projection(cx))),
                     )
                     .child(
                         Button::new("fit")

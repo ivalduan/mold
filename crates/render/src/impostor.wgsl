@@ -1,14 +1,21 @@
 // mold-render impostors: spheres and sticks drawn as two triangles each, with
 // the exact surface found per fragment by ray intersection and its depth
-// written (reversed Z: 1 at the near plane, 0 at infinity).
+// written (reversed Z: 1 at the near plane, 0 at the far one or infinity).
 //
-// Two targets: colour, and the atom id (global atom index + 1, 0 = nothing)
-// that picking reads back.
+// Two kinds of pass use them:
+// - the geometry pass writes the G-buffer: view-space normal, albedo, the
+//   atom id (global atom index + 1, 0 = nothing) that picking reads back,
+//   and depth;
+// - the shadow passes (ambient-occlusion directions and the key light)
+//   write depth only, through an orthographic camera.
+// Rays are built from the inverse projection, so the same code serves
+// perspective and orthographic cameras.
 
 struct Globals {
     view: mat4x4<f32>,
     proj: mat4x4<f32>,
-    // x, y: viewport size in pixels.
+    inv_proj: mat4x4<f32>,
+    // x, y: viewport size in pixels; z: 1 for an orthographic projection.
     viewport: vec4<f32>,
     // x: sphere scale (of the vdW radius), y: minimum sphere radius,
     // z: stick radius.
@@ -49,13 +56,8 @@ fn atom_color(atom: u32) -> vec4<f32> {
     return element_table[atom_element(atom)].color;
 }
 
-// A headlight with a little specular, enough to read the shapes.
-fn shade(base: vec3<f32>, normal: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
-    let light = normalize(vec3<f32>(0.35, 0.5, 1.0));
-    let diffuse = max(dot(normal, light), 0.0);
-    let half_vector = normalize(light - dir);
-    let specular = pow(max(dot(normal, half_vector), 0.0), 48.0) * 0.35;
-    return base * (0.22 + diffuse * 0.8) + vec3<f32>(specular);
+fn is_ortho() -> bool {
+    return globals.viewport.z > 0.5;
 }
 
 fn depth_of(view_pos: vec3<f32>) -> f32 {
@@ -63,18 +65,33 @@ fn depth_of(view_pos: vec3<f32>) -> f32 {
     return clip.z / clip.w;
 }
 
-// The view-space ray direction through a fragment (the eye is the origin).
-fn view_ray(frag: vec4<f32>) -> vec3<f32> {
+struct Ray {
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+};
+
+// The view-space ray through a fragment, starting on the near plane.
+fn frag_ray(frag: vec4<f32>) -> Ray {
     let ndc = vec2<f32>(
         2.0 * frag.x / globals.viewport.x - 1.0,
         1.0 - 2.0 * frag.y / globals.viewport.y,
     );
-    return normalize(vec3<f32>(ndc.x / globals.proj[0][0], ndc.y / globals.proj[1][1], -1.0));
+    let near = globals.inv_proj * vec4<f32>(ndc, 1.0, 1.0);
+    let mid = globals.inv_proj * vec4<f32>(ndc, 0.5, 1.0);
+    let origin = near.xyz / near.w;
+    return Ray(origin, normalize(mid.xyz / mid.w - origin));
 }
 
-struct FragmentOut {
-    @location(0) color: vec4<f32>,
-    @location(1) id: u32,
+struct GBufferOut {
+    // View-space unit normal.
+    @location(0) normal: vec4<f32>,
+    // Linear albedo; a: 1 (reserved for material flags).
+    @location(1) albedo: vec4<f32>,
+    @location(2) id: u32,
+    @builtin(frag_depth) depth: f32,
+};
+
+struct DepthOut {
     @builtin(frag_depth) depth: f32,
 };
 
@@ -82,12 +99,10 @@ struct FragmentOut {
 
 struct SphereOut {
     @builtin(position) clip: vec4<f32>,
-    // The quad corner in view space, so the fragment can cast its ray.
-    @location(0) view_pos: vec3<f32>,
-    @location(1) @interpolate(flat) center: vec3<f32>,
-    @location(2) @interpolate(flat) radius: f32,
-    @location(3) @interpolate(flat) color: vec4<f32>,
-    @location(4) @interpolate(flat) atom: u32,
+    @location(0) @interpolate(flat) center: vec3<f32>,
+    @location(1) @interpolate(flat) radius: f32,
+    @location(2) @interpolate(flat) color: vec4<f32>,
+    @location(3) @interpolate(flat) atom: u32,
 };
 
 // One instance per atom: `instance_index` is the global atom index (the draw's
@@ -99,14 +114,17 @@ fn sphere_vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) atom: 
     let vdw = element_table[atom_element(atom)].radius.x;
     let radius = max(vdw * globals.radii.x, globals.radii.y);
     // In front of the centre by the radius and wide enough to cover the
-    // silhouette from up close and off-axis; the fragment discards the rest.
+    // silhouette from up close and off-axis (perspective only); the fragment
+    // discards the rest.
     let front = center + vec3<f32>(0.0, 0.0, radius);
-    let grow = length(center) / max(length(center) - radius, 1e-3);
+    var grow = 1.0;
+    if (!is_ortho()) {
+        grow = length(center) / max(length(center) - radius, 1e-3);
+    }
     let view_pos = front + vec3<f32>(corner * radius * grow * 1.3, 0.0);
 
     var out: SphereOut;
     out.clip = globals.proj * vec4<f32>(view_pos, 1.0);
-    out.view_pos = view_pos;
     out.center = center;
     out.radius = radius;
     out.color = atom_color(atom);
@@ -114,27 +132,47 @@ fn sphere_vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) atom: 
     return out;
 }
 
-@fragment
-fn sphere_fs(in: SphereOut) -> FragmentOut {
-    let dir = normalize(in.view_pos);
-    let b = dot(dir, in.center);
-    let c = dot(in.center, in.center) - in.radius * in.radius;
-    let discriminant = b * b - c;
-    if (discriminant < 0.0) {
-        discard;
-    }
-    let t = b - sqrt(discriminant);
-    if (t <= 0.0) {
-        discard;
-    }
-    let hit = dir * t;
-    let normal = normalize(hit - in.center);
+struct Hit {
+    t: f32,
+    normal: vec3<f32>,
+};
 
-    var out: FragmentOut;
-    out.color = vec4<f32>(shade(in.color.rgb, normal, dir), 1.0);
+// Front intersection with the sphere, t < 0 for a miss.
+fn hit_sphere(ray: Ray, center: vec3<f32>, radius: f32) -> Hit {
+    let oc = ray.origin - center;
+    let b = dot(oc, ray.dir);
+    let c = dot(oc, oc) - radius * radius;
+    let h = b * b - c;
+    if (h < 0.0) {
+        return Hit(-1.0, vec3<f32>(0.0));
+    }
+    let t = -b - sqrt(h);
+    return Hit(t, (oc + ray.dir * t) / radius);
+}
+
+@fragment
+fn sphere_fs(in: SphereOut) -> GBufferOut {
+    let ray = frag_ray(in.clip);
+    let hit = hit_sphere(ray, in.center, in.radius);
+    if (hit.t <= 0.0) {
+        discard;
+    }
+    var out: GBufferOut;
+    out.normal = vec4<f32>(normalize(hit.normal), 1.0);
+    out.albedo = vec4<f32>(in.color.rgb, 1.0);
     out.id = in.atom + 1u;
-    out.depth = depth_of(hit);
+    out.depth = depth_of(ray.origin + ray.dir * hit.t);
     return out;
+}
+
+@fragment
+fn sphere_depth_fs(in: SphereOut) -> DepthOut {
+    let ray = frag_ray(in.clip);
+    let hit = hit_sphere(ray, in.center, in.radius);
+    if (hit.t <= 0.0) {
+        discard;
+    }
+    return DepthOut(depth_of(ray.origin + ray.dir * hit.t));
 }
 
 // ---- Sticks ----------------------------------------------------------------
@@ -156,6 +194,7 @@ fn stick_vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) bond_in
     let a = (globals.view * vec4<f32>(atom_position(bond.x), 1.0)).xyz;
     let b = (globals.view * vec4<f32>(atom_position(bond.y), 1.0)).xyz;
     let r = globals.radii.z;
+    let ortho = is_ortho();
 
     var out: StickOut;
     out.a = a;
@@ -164,7 +203,7 @@ fn stick_vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) bond_in
     out.color_b = atom_color(bond.y);
     out.atoms = bond;
     // An end at or behind the eye: drop the stick (its atoms' spheres stay).
-    if (-a.z <= r * 1.5 || -b.z <= r * 1.5) {
+    if (!ortho && (-a.z <= r * 1.5 || -b.z <= r * 1.5)) {
         out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
@@ -176,8 +215,12 @@ fn stick_vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) bond_in
     let sa = ca.xy / ca.w * half;
     let sb = cb.xy / cb.w * half;
     let focal = globals.proj[1][1] * half.y;
-    let ra = r * focal / max(-a.z - r, 1e-3) * 1.3 + 1.0;
-    let rb = r * focal / max(-b.z - r, 1e-3) * 1.3 + 1.0;
+    var ra = r * focal * 1.3 + 1.0;
+    var rb = ra;
+    if (!ortho) {
+        ra = r * focal / max(-a.z - r, 1e-3) * 1.3 + 1.0;
+        rb = r * focal / max(-b.z - r, 1e-3) * 1.3 + 1.0;
+    }
     let span = sb - sa;
     let len = length(span);
     var axis = vec2<f32>(1.0, 0.0);
@@ -198,42 +241,64 @@ fn stick_vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) bond_in
     return out;
 }
 
-@fragment
-fn stick_fs(in: StickOut) -> FragmentOut {
-    let dir = view_ray(in.clip);
-    let r = globals.radii.z;
-    // Ray (origin 0) against the infinite cylinder around a→b, then clipped to
-    // the segment.
-    let ba = in.b - in.a;
-    let oc = -in.a;
+struct StickHit {
+    t: f32,
+    normal: vec3<f32>,
+    // Along a → b, 0 to 1.
+    along: f32,
+};
+
+// Ray against the open cylinder around a → b (iq's formula), t < 0 for a
+// miss.
+fn hit_stick(ray: Ray, a: vec3<f32>, b: vec3<f32>, r: f32) -> StickHit {
+    let ba = b - a;
+    let oc = ray.origin - a;
     let baba = dot(ba, ba);
-    let bard = dot(ba, dir);
+    let bard = dot(ba, ray.dir);
     let baoc = dot(ba, oc);
     let k2 = baba - bard * bard;
-    let k1 = baba * dot(oc, dir) - baoc * bard;
+    let k1 = baba * dot(oc, ray.dir) - baoc * bard;
     let k0 = baba * dot(oc, oc) - baoc * baoc - r * r * baba;
     let h = k1 * k1 - k2 * k0;
     if (h < 0.0 || k2 < 1e-6) {
-        discard;
+        return StickHit(-1.0, vec3<f32>(0.0), 0.0);
     }
     let t = (-k1 - sqrt(h)) / k2;
     let y = baoc + t * bard;
-    if (t <= 0.0 || y < 0.0 || y > baba) {
+    if (y < 0.0 || y > baba) {
+        return StickHit(-1.0, vec3<f32>(0.0), 0.0);
+    }
+    let normal = (oc + ray.dir * t - ba * (y / baba)) / r;
+    return StickHit(t, normal, y / baba);
+}
+
+@fragment
+fn stick_fs(in: StickOut) -> GBufferOut {
+    let ray = frag_ray(in.clip);
+    let hit = hit_stick(ray, in.a, in.b, globals.radii.z);
+    if (hit.t <= 0.0) {
         discard;
     }
-    let hit = dir * t;
-    let normal = (oc + dir * t - ba * (y / baba)) / r;
-    let near_b = y > baba * 0.5;
-
-    var out: FragmentOut;
+    var out: GBufferOut;
     var color = in.color_a;
     var atom = in.atoms.x;
-    if (near_b) {
+    if (hit.along > 0.5) {
         color = in.color_b;
         atom = in.atoms.y;
     }
-    out.color = vec4<f32>(shade(color.rgb, normal, dir), 1.0);
+    out.normal = vec4<f32>(normalize(hit.normal), 1.0);
+    out.albedo = vec4<f32>(color.rgb, 1.0);
     out.id = atom + 1u;
-    out.depth = depth_of(hit);
+    out.depth = depth_of(ray.origin + ray.dir * hit.t);
     return out;
+}
+
+@fragment
+fn stick_depth_fs(in: StickOut) -> DepthOut {
+    let ray = frag_ray(in.clip);
+    let hit = hit_stick(ray, in.a, in.b, globals.radii.z);
+    if (hit.t <= 0.0) {
+        discard;
+    }
+    return DepthOut(depth_of(ray.origin + ray.dir * hit.t));
 }
