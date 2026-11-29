@@ -1,6 +1,6 @@
 # 0013. Render pipeline for publication-quality real-time images
 
-- Status: Proposed
+- Status: Accepted (2026-11-29)
 - Date: 2026-11-29
 - Deciders: product owner (accepts); WS-08 render (proposes)
 - Workstream: WS-08 render
