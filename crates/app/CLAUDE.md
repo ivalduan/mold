@@ -96,9 +96,12 @@ nearest `workers/` above the executable).
   to a file). Replacing the graph clears both panels.
 - **One selection bus, pose-table ids on it.** The app owns the `SelectionHub`; the
   table and the 3D view connect to it. The 3D view maps through its `PoseView`: one
-  selected row → that pose alone over the receptor (`ShowOnly`) and framed; none → all
-  poses; several → all poses, because the render host can show one pose or all (a
-  "show these poses" message is a `render` follow-up). A 3D pick selects the pick's row;
+  selected row → that pose alone over the receptor (`ShowOnly`); none → all poses;
+  several → all poses, because the render host can show one pose or all (a "show these
+  poses" message is a `render` follow-up). The camera stays put: `Msg::Fit` frames every
+  drawn layer, the shared receptor included, so it cannot frame one pose ("fit this
+  pose" is another `render` follow-up). A 3D pick selects the pick's row (checked by
+  hand 2026-11-30: a ligand click selected row 51 and scrolled the table to it);
   picking the receptor selects nothing.
 - **Running does not modify the document.** Provenance from a run is not written back
   yet (`mold run --save-provenance` does it headless).
@@ -108,8 +111,9 @@ nearest `workers/` above the executable).
 
 ## Not done yet (next PRs)
 - Several selected poses shown together in 3D (needs a `render` message).
-- A 3D pick → row selection is checked by hand only: a synthetic click on a ligand
-  atom can hit the pocket side chains in front of it.
+- Framing the selected pose in 3D (needs a `render` "fit this pose" message).
+- A 3D pick → row selection is checked by hand (it works), not in the self-test: a
+  synthetic click on a ligand atom can hit the pocket side chains in front of it.
 - Provenance from an in-app run into the saved recipe.
 - One-command demo from a fresh clone, `dxcompiler.dll` beside the executable
   (render looks there first; dev machines use the Windows SDK's), CONTRIBUTING section.

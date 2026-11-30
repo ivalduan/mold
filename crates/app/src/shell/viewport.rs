@@ -210,10 +210,14 @@ impl ViewportPanel {
         cx.notify();
     }
 
-    /// Another panel selected poses. One pose: show it alone (over the receptor) and
-    /// frame it. None: show every pose again. Several: every pose, since the render
-    /// host can show one pose or all of them (a "show these" message is a `render`
-    /// follow-up).
+    /// Another panel selected poses. One pose: show it alone (over the receptor). None:
+    /// show every pose again. Several: every pose, since the render host can show one
+    /// pose or all of them (a "show these" message is a `render` follow-up).
+    ///
+    /// The camera stays where the user put it. `Msg::Fit` frames every drawn layer,
+    /// and the shared receptor is always drawn, so a fit would frame the whole protein
+    /// rather than the pose (and undo the user's zoom). Framing one pose needs a
+    /// `render` message ("fit this pose"), not there yet.
     fn on_selection(&mut self, p: Publication, cx: &mut Context<Self>) {
         if self.connection.as_ref().is_some_and(|c| p.is_from(c.panel)) {
             return;
@@ -229,9 +233,6 @@ impl ViewportPanel {
         }
         self.focused = single;
         self.send(Msg::ShowOnly(single.map(|p| view.scene_pose(p))));
-        if single.is_some() {
-            self.send(Msg::Fit);
-        }
         cx.notify();
     }
 
