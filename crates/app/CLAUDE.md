@@ -77,6 +77,11 @@ nearest `workers/` above the executable).
   focus); the Edit menu forwards to it. Binding them globally too would apply them twice.
 - **The viewport cannot take keyboard focus** (its input goes to the render thread, not
   GPUI), so "Fit" is a menu item and a panel button, not a key.
+- **One theme: dark.** GPUI Kit starts light; the canvas (`ui-graph`'s fixed palette)
+  and the 3D view are dark, so the app switches GPUI Kit to dark at start-up. A light
+  mode as a user setting needs: a palette in `ui-graph` chosen from the theme (its
+  colours are constants today), light variants of the port/badge colours, a
+  `Msg::SetLook` background from the app, and a settings file. Not done yet.
 - **The 3D view is optional**: no adapter or no backend → a message in the panel and on
   stderr; the rest of the app works.
 - **Editing registry vs run registry**: the app edits against `Host::registry()` (no
@@ -127,5 +132,6 @@ nearest `workers/` above the executable).
 - A 3D pick → row selection is checked by hand (it works), not in the self-test: a
   synthetic click on a ligand atom can hit the pocket side chains in front of it.
 - Provenance from an in-app run into the saved recipe.
+- Light theme as a user setting (see "One theme: dark" above).
 - Viewport context menu; a viewport click does not dismiss an open GPUI Kit dropdown
   (ADR-0003); device-lost recovery.

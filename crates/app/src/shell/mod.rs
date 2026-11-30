@@ -58,6 +58,8 @@ impl Args {
 pub fn run(args: Args) {
     application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
+        // The canvas and the 3D view are dark; GPUI Kit starts light.
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
         actions::install(cx);
         let bounds = Bounds::centered(None, size(px(1600.), px(960.)), cx);
         let options = WindowOptions {
