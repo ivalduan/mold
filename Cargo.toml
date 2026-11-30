@@ -82,6 +82,27 @@ clap = { version = "4.6.10", default-features = false, features = [
     "error-context",
 ] }
 
+# nodes: the MSA Query node's one network provider (the public ColabFold MSA server).
+# A **blocking** client, which is the hard constraint: `reqwest` and every other
+# mainstream Rust client is built on tokio, and no crate below the UI band may link an
+# async runtime (the same rule that holds polars below 0.54). ureq's required
+# dependencies are base64, log, percent-encoding, httparse/http and ureq-proto — no
+# executor, no futures. TLS is rustls (`ring`, no OpenSSL to find on Linux) with the
+# **platform verifier**, so an in-house CA works: a private MSA endpoint on a company
+# network is a v0.1 design goal (ADR-0014), and bundled Mozilla roots alone would
+# refuse it. `gzip` and `json` are off: the MSA provider inflates the server's
+# `.tar.gz` body itself and parses JSON with the serde_json already in the tree.
+ureq = { version = "3.5.2", default-features = false, features = [
+    "rustls",
+    "platform-verifier",
+] }
+# nodes: the ColabFold MSA server returns its alignment as a gzipped tar. `rust_backend`
+# (miniz_oxide) rather than `zlib`, so there is no C library to find. Already in the
+# lock (through the GPUI tree and ureq's own default `gzip` feature), so this adds no
+# new crate. The tar itself is 40 lines in `msa/colabfold.rs`: a dependency for that
+# would buy nothing (`tar` also drags in filetime and xattr).
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+
 # Dev only: property tests and benchmarks (geom first; any crate may use them).
 proptest = "1.12"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }

@@ -129,12 +129,14 @@ A step earns its own node when it has its own cache key, failure mode or runtime
 Viewport representations: spheres, sticks (GPU impostors), cartoon ribbons, pocket surface.
 
 ## MSA
-The one server-shaped step (ColabFold DBs ≈ 940 GB disk; interactive search wants 768 GB–1 TB RAM). Decided:
+The one server-shaped step (ColabFold DBs ≈ 940 GB disk; interactive search wants 768 GB–1 TB RAM). Decided, and built — the consent model is [ADR-0014](../adr/0014-msa-provider-and-consent.md):
 - MSA retrieval belongs to its own node, cached on the receptor sequence hash. One target × 500 ligands = one MSA.
-- v0.1 queries the public ColabFold MSA server, serially and rate-limited, and caches the `.a3m` beside the recipe.
+- v0.1 queries the public ColabFold MSA server, serially and rate-limited, and caches the `.a3m` beside the recipe — in `<recipe dir>/.mold-msa`, keyed by the sequence hash, never a shared user-level cache.
 - `MsaProvider` trait from the first commit (later: private endpoint, self-hosted MMseqs2, no-retention providers).
-- `.a3m` import always available; makes no network call.
+- `.a3m` import always available; makes no network call, and needs no consent.
 - The node says where the sequence is going **before** sending it; the recipe records which provider answered.
+- **A headless run refuses a network provider unless the command line allows it** (`mold run --allow-network`, exit 6 otherwise, nothing sent; product owner 2026-11-30). A recipe cannot grant consent, because a recipe travels and consent does not. `mold check` reports the need without sending anything.
+- The MSA node cooks on the **controller**, whatever executor the recipe names: it is Rust-native, so `mold-jobs` runs it in process (ADR-0009 §2). Sending the sequence to a worker host as well would mean it leaves twice.
 
 ## Viewport
 Settled by `javagg/gpui-fast-wgpu-demo`: a custom GPUI `Element` rendered by wgpu, GPUI painting above it, no fork. Develop on Windows first; macOS/Linux ≈ a day each later; browser out of scope. The `ViewportBackend` trait is thin (surface from GPUI native surface; needs explicit commit?). Everything above it is pure wgpu in `render`. Details and Windows workarounds: [crates/ui-viewport/CLAUDE.md](../crates/ui-viewport/CLAUDE.md).

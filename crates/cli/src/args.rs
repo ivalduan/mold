@@ -37,6 +37,10 @@ pub struct RunArgs {
     pub save_provenance: Option<PathBuf>,
     /// `--no-outputs`: cook and report, write nothing.
     pub write_outputs: bool,
+    /// `--allow-network`: let an MSA provider send the receptor sequence off this
+    /// machine. Off by default, and the only way to turn it on (ADR-0014): a recipe
+    /// cannot grant it, because a recipe travels and consent does not.
+    pub allow_network: bool,
     /// `-1` quiet, `0` default, `1+` verbose.
     pub verbosity: i8,
 }
@@ -56,6 +60,8 @@ EXIT CODES:
   3  the recipe is invalid (the message carries its line and column)
   4  this machine is misconfigured: unknown executor key, bad profile or manifest
   5  a file could not be read or written
+  6  the recipe would send data off this machine and --allow-network was not given
+     (nothing was sent)
 
 OUTPUT:
   Progress goes to stderr, results to stdout, so `mold run r.toml > results` keeps
@@ -71,7 +77,18 @@ OUTPUT:
 
   Paths inside a recipe are resolved as written, so run it from the directory its
   paths assume. The run directory holds the item cache and the workers' run
-  directories: a second run over the same one cooks nothing.";
+  directories: a second run over the same one cooks nothing.
+
+LEAVING THIS MACHINE:
+  A recipe whose MSA Query node names a network provider (`provider = \"colabfold\"`)
+  would send the receptor sequence to that server. Without --allow-network the run
+  fails with exit 6 before anything is sent, and the message says both how to allow
+  it and how to import a local .a3m instead. With it, the provider and its endpoint
+  are named on stderr before the first request. `mold check` reports the same thing
+  and sends nothing. An alignment fetched this way is cached in
+  <recipe dir>/.mold-msa, keyed by the sequence hash, so it is fetched once.
+
+  A remote executor is announced the same way (ADR-0009): see --executor.";
 
 const AFTER_CHECK: &str = "\
 Loads the recipe, validates it against this build's node kinds and resolves every
@@ -160,6 +177,12 @@ pub fn cli() -> clap::Command {
                         .help("Write the recipe back here with what answered (worker, model, model version). Canonical form: comments are not preserved"),
                 )
                 .arg(
+                    Arg::new("allow-network")
+                        .long("allow-network")
+                        .action(ArgAction::SetTrue)
+                        .help("Let an MSA provider send the receptor sequence to the server the recipe names (off by default; the provider and endpoint are announced before the first request)"),
+                )
+                .arg(
                     Arg::new("no-outputs")
                         .long("no-outputs")
                         .action(ArgAction::SetTrue)
@@ -226,6 +249,7 @@ fn run_args(m: &ArgMatches) -> RunArgs {
         workers: m.get_one::<PathBuf>("workers").cloned(),
         save_provenance: m.get_one::<PathBuf>("save-provenance").cloned(),
         write_outputs: !m.get_flag("no-outputs"),
+        allow_network: m.get_flag("allow-network"),
         verbosity: if m.get_flag("quiet") {
             -1
         } else {
@@ -266,6 +290,10 @@ mod tests {
         );
         assert_eq!(r.targets, []);
         assert!(r.write_outputs);
+        assert!(
+            !r.allow_network,
+            "nothing leaves this machine unless the command line says so"
+        );
         assert_eq!(r.verbosity, 0);
     }
 
@@ -292,6 +320,7 @@ mod tests {
             "--save-provenance",
             "p.toml",
             "--no-outputs",
+            "--allow-network",
             "-vv",
         ]);
         assert_eq!(r.run_dir, Some(PathBuf::from("d")));
@@ -305,6 +334,7 @@ mod tests {
         assert_eq!(r.workers, Some(PathBuf::from("w")));
         assert_eq!(r.save_provenance, Some(PathBuf::from("p.toml")));
         assert!(!r.write_outputs);
+        assert!(r.allow_network);
         assert_eq!(r.verbosity, 2);
     }
 
@@ -366,6 +396,8 @@ mod tests {
             "--targets",
             ".receptor.cif",
             "stderr",
+            "--allow-network",
+            "LEAVING THIS MACHINE",
         ] {
             assert!(
                 help.contains(want),

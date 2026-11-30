@@ -41,23 +41,6 @@ fn id(s: &str) -> NodeId {
     NodeId::new(s)
 }
 
-/// Two ligand records, written into `root`: the gefitinib fixture and a copy under
-/// another title. `mol` reads SDF, not SMILES (`ligands.smi` needs `chem`), and the
-/// committed SDF holds one record — two makes the per-ligand fan-out visible.
-fn ligands_file(root: &Path) -> PathBuf {
-    let one = std::fs::read_to_string(common::fixture("egfr/reference_ligand.sdf")).unwrap();
-    assert!(one.trim_end().ends_with("$$$$"), "a complete SDF record");
-    let path = root.join("ligands.sdf");
-    // The title is the only place the fixture spells `4WKQ_IRE`; its `comp_id` data
-    // item is `IRE` alone, so renaming the title renames just the second record.
-    std::fs::write(
-        &path,
-        format!("{one}{}", one.replacen("4WKQ_IRE", "IRE-COPY", 1)),
-    )
-    .unwrap();
-    path
-}
-
 /// `load_structure + load_ligands -> cofold -> pose_gate`, on executor `local`.
 fn fixture_graph(reg: &Arc<Registry>, root: &Path) -> mold_graph::Graph {
     let mut ed = Editor::new(reg.clone());
@@ -70,8 +53,12 @@ fn fixture_graph(reg: &Arc<Registry>, root: &Path) -> mold_graph::Graph {
     let receptor = common::fixture("egfr/receptor.cif");
     ed.set_param(&id("receptor"), "path", receptor.to_str().unwrap())
         .unwrap();
-    ed.set_param(&id("ligands"), "path", ligands_file(root).to_str().unwrap())
-        .unwrap();
+    ed.set_param(
+        &id("ligands"),
+        "path",
+        common::ligands_file(root).to_str().unwrap(),
+    )
+    .unwrap();
     ed.set_param(&id("cofold"), "samples", SAMPLES).unwrap();
     ed.set_param(&id("cofold"), "seed", SEED).unwrap();
 

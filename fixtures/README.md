@@ -18,6 +18,7 @@ fixtures/
     reference.cif      the same chain with the gefitinib crystal pose, for pocket RMSD
     reference_ligand.sdf  gefitinib crystal pose with explicit bonds
     pocket.toml        the 22 pocket residues, and how they were chosen
+    receptor.a3m       three EGFR constructs aligned: the MSA Query node's offline input
     ligands.smi        395 ligands + 6 deliberately unparsable entries
     ligands.bad.txt    which ids must fail to parse, and why
     ligands.provenance.toml  upstream snapshot, counts, versions
@@ -35,7 +36,7 @@ fixtures/
 | `mold-mol` | `structures/`, `cache/egfr-300poses.cif` | parser goldens; the 300-pose load bench |
 | `mold-chem` | `egfr/ligands.smi`, `egfr/ligands.bad.txt` | `LigandSet` parsing, per-ligand error reporting |
 | `mold-geom` | `posebusters/reference.csv` (+ `inputs/`) | cross-validating the pose gate; pocket RMSD via `egfr/pocket.toml` |
-| `mold-nodes` | `egfr/receptor.cif`, `egfr/ligands.smi` | end-to-end recipes |
+| `mold-nodes` | `egfr/receptor.cif`, `egfr/ligands.smi`, `egfr/receptor.a3m` | end-to-end recipes; the MSA Query node's `.a3m` import |
 
 `cargo test` needs no Python and makes no network call: every file a test reads
 is committed, except the 300-pose set, which is generated (below).
@@ -58,6 +59,7 @@ outputs byte-for-byte (checked: identical sha256 across runs).
 ```sh
 uv run fixtures/scripts/make_egfr_receptor.py          # egfr/receptor.cif, reference.cif, reference_ligand.sdf, pocket.toml
 uv run fixtures/scripts/make_ligands.py                # egfr/ligands.smi, ligands.bad.txt, ligands.provenance.toml
+uv run fixtures/scripts/make_msa.py                    # egfr/receptor.a3m
 uv run fixtures/scripts/make_posebusters_reference.py  # posebusters/reference.csv + inputs/
 uv run fixtures/scripts/make_pose_set.py               # cache/egfr-300poses.cif (59 MB, not committed)
 uv run fixtures/fetch.py update-checksums              # after any of the above

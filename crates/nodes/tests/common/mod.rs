@@ -38,6 +38,23 @@ pub fn workers() -> Arc<Workers> {
     )
 }
 
+/// Two ligand records, written into `root`: the gefitinib fixture and a copy under
+/// another title. `mol` reads SDF, not SMILES (`ligands.smi` needs `chem`), and the
+/// committed SDF holds one record -- two makes the per-ligand fan-out visible.
+pub fn ligands_file(root: &Path) -> PathBuf {
+    let one = std::fs::read_to_string(fixture("egfr/reference_ligand.sdf")).expect("the fixture");
+    assert!(one.trim_end().ends_with("$$$$"), "a complete SDF record");
+    let path = root.join("ligands.sdf");
+    // The title is the only place the fixture spells `4WKQ_IRE`; its `comp_id` data
+    // item is `IRE` alone, so renaming the title renames just the second record.
+    std::fs::write(
+        &path,
+        format!("{one}{}", one.replacen("4WKQ_IRE", "IRE-COPY", 1)),
+    )
+    .expect("a writable directory");
+    path
+}
+
 /// A unique directory under the system temp dir, removed on drop.
 #[derive(Debug)]
 pub struct TempDir(pub PathBuf);

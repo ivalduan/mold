@@ -1,0 +1,402 @@
+//! `mold run` and `mold check` against a recipe with an MSA Query node: the consent
+//! gate, the announcement, the provenance record and the `.a3m` cache.
+//!
+//! The network provider is pointed at a **local listener** in this process, so no test
+//! here reaches the internet. The premise is established rather than inherited: the
+//! listener is bound to `127.0.0.1:0`, its real port is read back, and the recipe is
+//! written with that port — nothing assumes a port is free and nothing waits on a
+//! server to come up.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use common::{TempDir, mold, slashes};
+
+// ---- A recording HTTP listener ------------------------------------------------------
+
+/// What the listener answers with, per request index.
+type Script = Arc<dyn Fn(usize) -> (u16, Vec<u8>) + Send + Sync>;
+
+struct Double {
+    addr: SocketAddr,
+    paths: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Double {
+    /// Bound and listening when this returns.
+    fn new(script: Script) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let addr = listener.local_addr().expect("the port the OS gave us");
+        let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (paths, stop) = (paths.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    let n = paths.lock().expect("the log").len();
+                    if let Some(path) = serve(&stream, &script, n) {
+                        paths.lock().expect("the log").push(path);
+                    }
+                }
+            })
+        };
+        Self {
+            addr,
+            paths,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// A listener that must never be reached. It answers rather than panicking -- a
+    /// panic in this thread would not fail the test, while an empty request log does.
+    fn forbidden() -> Self {
+        Self::new(Arc::new(|_| {
+            (500, b"this request should never have been made".to_vec())
+        }))
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.paths.lock().expect("the log").clone()
+    }
+}
+
+impl Drop for Double {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the blocking `accept` instead of waiting for it.
+        let _ = TcpStream::connect(self.addr);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Read one HTTP request, answer it from the script, return the path it asked for.
+fn serve(stream: &TcpStream, script: &Script, n: usize) -> Option<String> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut start = String::new();
+    reader.read_line(&mut start).ok()?;
+    let path = start.split_whitespace().nth(1)?.to_string();
+    let mut length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 || line.trim_end().is_empty() {
+            break;
+        }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = v.trim().parse().unwrap_or(0);
+        }
+    }
+    if length > 0 {
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).ok()?;
+    }
+    let (status, body) = script(n);
+    let mut out = stream;
+    let head = format!(
+        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = out.write_all(head.as_bytes());
+    let _ = out.write_all(&body);
+    let _ = out.flush();
+    let _ = out.shutdown(std::net::Shutdown::Write);
+    Some(path)
+}
+
+/// A gzipped tar holding the committed fixture alignment, as the real server answers.
+fn archive() -> Vec<u8> {
+    let a3m = std::fs::read(common::repo().join("fixtures/egfr/receptor.a3m"))
+        .expect("the fixture alignment");
+    let mut tar = Vec::new();
+    let mut header = [0u8; 512];
+    header[..10].copy_from_slice(b"uniref.a3m");
+    let size = format!("{:011o}\0", a3m.len());
+    header[124..124 + size.len()].copy_from_slice(size.as_bytes());
+    header[156] = b'0';
+    header[257..262].copy_from_slice(b"ustar");
+    header[263..265].copy_from_slice(b"00");
+    let checksum: u32 = header.iter().map(|b| *b as u32).sum::<u32>() + 8 * 32;
+    let chk = format!("{checksum:06o}\0 ");
+    header[148..148 + chk.len()].copy_from_slice(chk.as_bytes());
+    tar.extend_from_slice(&header);
+    tar.extend_from_slice(&a3m);
+    tar.resize(tar.len().next_multiple_of(512), 0);
+    tar.extend_from_slice(&[0u8; 1024]);
+
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&tar).expect("gzip");
+    gz.finish().expect("gzip")
+}
+
+// ---- Recipes ------------------------------------------------------------------------
+
+/// A recipe in `dir`: the committed receptor, and one MSA node with `params`.
+fn recipe(dir: &Path, params: &str) -> std::path::PathBuf {
+    let receptor = common::repo().join("fixtures/egfr/receptor.cif");
+    let text = format!(
+        "[recipe]\nformat = 1\nexecutor = \"local\"\n\n\
+         [node.receptor]\nkind = \"load_structure\"\n\n\
+         [node.receptor.params]\npath = \"{}\"\n\n\
+         [node.msa]\nkind = \"msa_query\"\n\
+         inputs = {{ sequence = \"receptor.sequence\" }}\n\n\
+         [node.msa.params]\n{params}\n",
+        slashes(&receptor)
+    );
+    let path = dir.join("msa.toml");
+    std::fs::write(&path, text).expect("a writable temp directory");
+    path
+}
+
+fn network_params(endpoint: &str) -> String {
+    format!("provider = \"colabfold\"\nendpoint = \"{endpoint}\"\n")
+}
+
+fn import_params() -> String {
+    format!(
+        "provider = \"a3m\"\npath = \"{}\"\n",
+        slashes(&common::repo().join("fixtures/egfr/receptor.a3m"))
+    )
+}
+
+/// Every `.a3m` under `dir`, sorted.
+fn cached(dir: &Path) -> Vec<String> {
+    fn walk(dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "a3m") {
+                out.push(
+                    p.file_name()
+                        .expect("a name")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out);
+    out.sort();
+    out
+}
+
+// ---- Consent ------------------------------------------------------------------------
+
+/// Product owner, 2026-11-30: a headless run refuses, **before anything is sent**, and
+/// the listener is the witness.
+#[test]
+fn a_headless_run_refuses_a_network_provider_and_sends_nothing() {
+    let tmp = TempDir::new("msa-refused");
+    let double = Double::forbidden();
+    let path = recipe(tmp.path(), &network_params(&double.endpoint()));
+    let run = mold(tmp.path(), ["run", path.to_str().expect("utf-8")]);
+
+    run.expect(6)
+        .says("node `msa`")
+        .says(&double.endpoint())
+        .says("Nothing was sent")
+        .says("--allow-network")
+        .says("provider = \"a3m\"");
+    assert_eq!(double.paths(), Vec::<String>::new(), "not one request");
+    assert_eq!(
+        cached(&tmp.path().join(".mold-msa")),
+        Vec::<String>::new(),
+        "and nothing cached"
+    );
+    // Exit 6 is its own code: "this needs permission", not "the recipe is wrong" (3)
+    // or "this machine is wrong" (4).
+    assert!(
+        !run.stdout.contains("ok:"),
+        "the run did not start: {}",
+        run.stdout
+    );
+}
+
+/// `mold check` answers the same question without sending anything, and does not call
+/// the recipe invalid for needing a flag.
+#[test]
+fn check_reports_the_need_for_permission_without_sending_anything() {
+    let tmp = TempDir::new("msa-check");
+    let double = Double::forbidden();
+    let path = recipe(tmp.path(), &network_params(&double.endpoint()));
+    mold(tmp.path(), ["check", path.to_str().expect("utf-8")])
+        .expect(0)
+        .says("node `msa`")
+        .says("`colabfold`")
+        .says(&double.endpoint())
+        .says("--allow-network")
+        .says("nothing was sent");
+    assert_eq!(double.paths(), Vec::<String>::new());
+
+    // An import needs no permission, so `check` says nothing about the network.
+    let path = recipe(tmp.path(), &import_params());
+    let run = mold(tmp.path(), ["check", path.to_str().expect("utf-8")]);
+    run.expect(0);
+    assert!(!run.stdout.contains("--allow-network"), "{}", run.stdout);
+}
+
+/// With the flag, the provider and the endpoint are named on stderr **before** the
+/// first request — proved by a listener that fails every request: the announcement is
+/// there even though nothing ever succeeded.
+#[test]
+fn with_the_flag_the_endpoint_is_announced_before_the_first_request() {
+    let tmp = TempDir::new("msa-announce");
+    let double = Double::new(Arc::new(|_| (503, b"down".to_vec())));
+    let path = recipe(tmp.path(), &network_params(&double.endpoint()));
+    let run = mold(
+        tmp.path(),
+        ["run", path.to_str().expect("utf-8"), "--allow-network"],
+    );
+
+    run.expect(1)
+        .says("queries the `colabfold` MSA provider")
+        .says("leaves this machine")
+        .says("HTTP 503");
+    assert_eq!(
+        double.paths(),
+        vec!["/ticket/msa".to_string()],
+        "it did try, after announcing"
+    );
+    assert_eq!(cached(&tmp.path().join(".mold-msa")), Vec::<String>::new());
+}
+
+// ---- A successful query -------------------------------------------------------------
+
+#[test]
+fn an_allowed_run_queries_caches_the_alignment_and_records_the_provider() {
+    let tmp = TempDir::new("msa-allowed");
+    let served = archive();
+    let double = Double::new(Arc::new(move |n| match n {
+        0 => (200, br#"{"id":"T1","status":"COMPLETE"}"#.to_vec()),
+        _ => (200, served.clone()),
+    }));
+    let path = recipe(tmp.path(), &network_params(&double.endpoint()));
+    let provenance = tmp.path().join("with-provenance.toml");
+    let run = mold(
+        tmp.path(),
+        [
+            "run",
+            path.to_str().expect("utf-8"),
+            "--allow-network",
+            "--save-provenance",
+            provenance.to_str().expect("utf-8"),
+        ],
+    );
+    run.expect(0).says("ok:").says("msa.msa.a3m");
+
+    assert_eq!(
+        double.paths(),
+        vec!["/ticket/msa".to_string(), "/result/download/T1".to_string()]
+    );
+
+    // The alignment is written out, so the intermediate is visible.
+    let out = std::fs::read_to_string(tmp.path().join(".mold-cache/msa/out").join("msa.msa.a3m"))
+        .expect("the written alignment");
+    assert!(
+        out.starts_with('#') || out.starts_with('>'),
+        "{}",
+        &out[..20]
+    );
+    assert_eq!(out.matches('>').count(), 3, "three sequences");
+
+    // Cached beside the recipe, keyed by the sequence hash, under the provider.
+    let files = cached(&tmp.path().join(".mold-msa"));
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].ends_with(".a3m"), "{files:?}");
+    assert!(
+        tmp.path().join(".mold-msa/colabfold").is_dir(),
+        "under the provider that answered"
+    );
+
+    // The recipe records which provider answered, and where from.
+    let text = std::fs::read_to_string(&provenance).expect("the saved recipe");
+    assert!(text.contains("[provenance.msa]"), "{text}");
+    assert!(text.contains("provider = \"colabfold\""), "{text}");
+    assert!(
+        text.contains(&format!("endpoint = \"{}\"", double.endpoint())),
+        "{text}"
+    );
+    assert!(text.contains("depth = 3"), "{text}");
+
+    // A second run with a cold item cache asks nothing: the `.a3m` beside the recipe
+    // is keyed by the sequence hash, so somebody else's compute is bought once.
+    std::fs::remove_dir_all(tmp.path().join(".mold-cache")).expect("clear the item cache");
+    let again = mold(
+        tmp.path(),
+        ["run", path.to_str().expect("utf-8"), "--allow-network"],
+    );
+    again.expect(0);
+    assert_eq!(double.paths().len(), 2, "no further request");
+}
+
+// ---- The offline path ---------------------------------------------------------------
+
+#[test]
+fn importing_an_a3m_needs_no_permission_and_records_the_provider() {
+    let tmp = TempDir::new("msa-import");
+    let path = recipe(tmp.path(), &import_params());
+    let provenance = tmp.path().join("with-provenance.toml");
+    mold(
+        tmp.path(),
+        [
+            "run",
+            path.to_str().expect("utf-8"),
+            "--save-provenance",
+            provenance.to_str().expect("utf-8"),
+        ],
+    )
+    .expect(0)
+    .says("ok:")
+    .says("msa.msa.a3m");
+
+    let text = std::fs::read_to_string(&provenance).expect("the saved recipe");
+    assert!(text.contains("provider = \"a3m\""), "{text}");
+    assert!(!text.contains("endpoint ="), "an import has none: {text}");
+    assert_eq!(
+        cached(&tmp.path().join(".mold-msa")),
+        Vec::<String>::new(),
+        "an import is not copied into the cache"
+    );
+}
+
+/// `--targets` narrows what counts: a node that will not cook sends nothing, so it
+/// needs no permission.
+#[test]
+fn a_target_that_does_not_need_the_msa_node_needs_no_permission() {
+    let tmp = TempDir::new("msa-targets");
+    let double = Double::forbidden();
+    let path = recipe(tmp.path(), &network_params(&double.endpoint()));
+    mold(
+        tmp.path(),
+        [
+            "run",
+            path.to_str().expect("utf-8"),
+            "--targets",
+            "receptor",
+        ],
+    )
+    .expect(0)
+    .says("ok:");
+    assert_eq!(double.paths(), Vec::<String>::new());
+}

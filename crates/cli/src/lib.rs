@@ -18,7 +18,7 @@
 mod args;
 pub mod out;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +28,7 @@ use mold_graph::{
     ParamValue, Registry, RunDirCache, Unpersisted, WorkItem,
 };
 use mold_jobs::{Executors, Manifest, ProfileSources, Profiles, Target, Workers};
+use mold_nodes::{MsaDestination, MsaProviders, NodeEnv};
 use mold_recipe::{Provenance, Recipe, RecipeError};
 
 pub use args::{CheckArgs, Command, RunArgs, cli, parse};
@@ -40,6 +41,12 @@ pub const WORKERS_VAR: &str = "MOLD_WORKERS";
 /// Directory, under the recipe's own directory, holding the default run directory.
 /// Already git-ignored by this repository.
 pub const CACHE_DIR: &str = ".mold-cache";
+
+/// Directory, under the recipe's own directory, holding alignments the MSA Query node
+/// fetched, keyed by the sequence hash. Beside the recipe and never user-level
+/// (ADR-0014 §4), so clearing the run directory does not buy a public server's compute
+/// again, and one project's target never lands in another's cache. Git-ignored.
+pub const MSA_CACHE_DIR: &str = ".mold-msa";
 
 /// What the process exits with. Distinguishing these is the point: a script can tell
 /// "this recipe is wrong" from "this machine is wrong" from "an item failed".
@@ -59,6 +66,9 @@ pub enum Exit {
     Config,
     /// A file could not be read or written.
     Io,
+    /// The recipe would send data off this machine and nothing allowed it
+    /// (ADR-0014 §3). **Nothing was sent.**
+    Consent,
 }
 
 impl Exit {
@@ -70,6 +80,7 @@ impl Exit {
             Self::Recipe => 3,
             Self::Config => 4,
             Self::Io => 5,
+            Self::Consent => 6,
         }
     }
 }
@@ -125,7 +136,15 @@ pub fn run(cmd: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
 // ---- run ----------------------------------------------------------------------------
 
 fn cook(a: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> R<Exit> {
-    let (recipe, registry, workers) = load(&a.recipe, a.workers.as_deref())?;
+    let env = NodeEnv::new()
+        .allow_network(a.allow_network)
+        .with_msa_cache(msa_cache_dir(&a.recipe));
+    let Loaded {
+        recipe,
+        registry,
+        workers,
+        providers,
+    } = load(&a.recipe, a.workers.as_deref(), env)?;
 
     // The graph that runs. The one that is *saved* stays as it was read, so an
     // override never leaks into `--save-provenance`.
@@ -135,6 +154,17 @@ fn cook(a: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> R<Exit> {
     for w in worker_warnings(&graph, &registry, &workers) {
         let _ = writeln!(err, "mold: warning: {w}");
     }
+
+    // Product principle #4, before anything is scheduled: refuse, or say where the
+    // sequence is going. `--targets` narrows it, because a node that will not cook
+    // sends nothing.
+    let reaching = reachable(&graph, &targets);
+    let destinations: Vec<MsaDestination> =
+        mold_nodes::msa_destinations(&graph, &registry, &providers)
+            .into_iter()
+            .filter(|d| reaching.as_ref().is_none_or(|r| r.contains(&d.node)))
+            .collect();
+    consent(&destinations, a.allow_network, err)?;
 
     let mut profiles = Profiles::load(&ProfileSources::from_env()).map_err(Fail::config)?;
     if let Some(slots) = a.jobs {
@@ -214,7 +244,13 @@ fn cook(a: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> R<Exit> {
 // ---- check --------------------------------------------------------------------------
 
 fn check(a: &CheckArgs, out: &mut dyn Write, err: &mut dyn Write) -> R<Exit> {
-    let (recipe, registry, workers) = load(&a.recipe, a.workers.as_deref())?;
+    // No network access and no MSA cache: `check` cooks nothing, so it needs neither.
+    let Loaded {
+        recipe,
+        registry,
+        workers,
+        providers,
+    } = load(&a.recipe, a.workers.as_deref(), NodeEnv::new())?;
     // The keys `run` would resolve, including the local default.
     let graph = &effective(&recipe.graph, None);
     for w in worker_warnings(graph, &registry, &workers) {
@@ -237,6 +273,15 @@ fn check(a: &CheckArgs, out: &mut dyn Write, err: &mut dyn Write) -> R<Exit> {
             profile.origin,
             profile.slots,
             profile.gpus,
+        );
+    }
+    // What `run` would send, and what it would need to be allowed to. Nothing is
+    // sent to find out.
+    for d in mold_nodes::msa_destinations(graph, &registry, &providers) {
+        let _ = writeln!(
+            out,
+            "node `{}`: MSA provider `{}` at {} — `mold run` needs --allow-network              (nothing was sent to check this)",
+            d.node, d.provider, d.endpoint
         );
     }
     let unbound = graph.unbound_inputs(&registry);
@@ -280,18 +325,30 @@ fn effective(graph: &Graph, executor: Option<&str>) -> Graph {
 
 // ---- loading ------------------------------------------------------------------------
 
-type Loaded = (Recipe, Arc<Registry>, Arc<Workers>);
+struct Loaded {
+    recipe: Recipe,
+    registry: Arc<Registry>,
+    workers: Arc<Workers>,
+    providers: Arc<MsaProviders>,
+}
 
-fn load(path: &Path, workers_dir: Option<&Path>) -> R<Loaded> {
+fn load(path: &Path, workers_dir: Option<&Path>, env: NodeEnv) -> R<Loaded> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Fail::io(format!("cannot read {}: {e}", display(path))))?;
     let workers = load_workers(workers_dir)?;
-    let registry = Arc::new(mold_nodes::registry_with_workers(workers.clone()));
+    let env = env.with_workers(workers.clone());
+    let providers = env.msa_providers();
+    let registry = Arc::new(env.registry());
     let recipe = mold_recipe::from_toml_with(&text, &registry).map_err(|e| Fail {
         exit: Exit::Recipe,
         message: recipe_error(path, &e),
     })?;
-    Ok((recipe, registry, workers))
+    Ok(Loaded {
+        recipe,
+        registry,
+        workers,
+        providers,
+    })
 }
 
 /// `<path>:<line>:<column>: <message>`, the shape an editor can jump to.
@@ -363,6 +420,16 @@ fn default_run_dir(recipe: &Path) -> PathBuf {
         .unwrap_or(Path::new("."))
         .join(CACHE_DIR)
         .join(stem)
+}
+
+/// `<recipe dir>/.mold-msa`: alignments the MSA Query node fetched, keyed by the
+/// sequence hash, beside the recipe (ADR-0014 §4).
+fn msa_cache_dir(recipe: &Path) -> PathBuf {
+    recipe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .join(MSA_CACHE_DIR)
 }
 
 /// The `--targets` node ids, checked against the graph.
@@ -463,6 +530,70 @@ fn announce_remote(executors: &Executors, graph: &Graph, err: &mut dyn Write) {
                 .unwrap_or_else(|| "this recipe".into())
         );
     }
+}
+
+/// Product principle #4 for the MSA node, the mirror of [`announce_remote`]: say
+/// where a sequence is going **before** it goes, and refuse the run when nothing
+/// allowed it (ADR-0014 section 3, product owner 2026-11-30).
+///
+/// Refusing on what the *recipe names*, rather than on whether this particular run
+/// would have hit a cache, is deliberate: it fails closed, it gives the same answer on
+/// a cold machine as on a warm one, and a recipe that is meant to query costs one flag.
+fn consent(destinations: &[MsaDestination], allowed: bool, err: &mut dyn Write) -> R<()> {
+    if destinations.is_empty() {
+        return Ok(());
+    }
+    if !allowed {
+        let mut message = String::new();
+        for d in destinations {
+            message.push_str(&format!(
+                "node `{}` would send its sequence to the `{}` MSA provider at {}\n",
+                d.node, d.provider, d.endpoint
+            ));
+        }
+        message.push_str(
+            "Nothing was sent. To allow it, re-run with --allow-network.\n\
+             To keep the sequence on this machine, import an alignment instead:\n",
+        );
+        message.push_str(&format!(
+            "    [node.{}.params]\n    provider = \"a3m\"\n    path = \"<target>.a3m\"",
+            destinations[0].node
+        ));
+        return Err(Fail {
+            exit: Exit::Consent,
+            message,
+        });
+    }
+    // Printed whatever the verbosity -- it is not progress -- and before the cook
+    // starts, so before the first request.
+    for d in destinations {
+        let _ = writeln!(
+            err,
+            "mold: node `{}` queries the `{}` MSA provider at {}: the receptor sequence \
+             leaves this machine",
+            d.node, d.provider, d.endpoint
+        );
+    }
+    Ok(())
+}
+
+/// The nodes `--targets` will actually cook: the targets and everything they depend
+/// on. `None` = no targets given, so every node cooks.
+fn reachable(graph: &Graph, targets: &[NodeId]) -> Option<BTreeSet<NodeId>> {
+    if targets.is_empty() {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<NodeId> = targets.to_vec();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(node) = graph.nodes.get(&id) {
+            stack.extend(node.inputs.values().map(|src| src.node.clone()));
+        }
+    }
+    Some(seen)
 }
 
 /// A node's resolved `worker` parameter: what the recipe set, else the kind's
@@ -718,10 +849,19 @@ fn provenance(
         if !items.items(id).iter().any(|i| i.state.is_done()) {
             continue;
         }
+        // "The recipe records which provider answered" (docs/architecture.md#msa). The
+        // node reports it as attributes, so this needs to know nothing about providers.
+        if node.kind == mold_nodes::kinds::MSA_QUERY {
+            let record = msa_record(&items.items(id));
+            if !record.is_empty() {
+                out.nodes.insert(id.clone(), record);
+            }
+            continue;
+        }
         let Some(name) = worker_param(registry, node) else {
             continue;
         };
-        let mut record = std::collections::BTreeMap::new();
+        let mut record = BTreeMap::new();
         record.insert("worker".to_string(), ParamValue::Str(name.clone()));
         if let Some(m) = workers.get(&name) {
             record.extend(manifest_record(m));
@@ -729,6 +869,25 @@ fn provenance(
         out.nodes.insert(id.clone(), record);
     }
     out
+}
+
+/// What answered an MSA node, from the first item that finished: which provider, the
+/// endpoint it used (absent for a local import) and how deep the alignment is.
+fn msa_record(items: &[&WorkItem]) -> BTreeMap<String, ParamValue> {
+    let mut record = BTreeMap::new();
+    let Some(result) = items
+        .iter()
+        .find(|i| i.state.is_done())
+        .and_then(|i| i.result.as_ref())
+    else {
+        return record;
+    };
+    for name in ["provider", "endpoint", "depth"] {
+        if let Some(value) = result.attrs.get(name) {
+            record.insert(name.to_string(), value.clone());
+        }
+    }
+    record
 }
 
 fn manifest_record(m: &Manifest) -> Vec<(String, ParamValue)> {
@@ -745,6 +904,7 @@ fn manifest_record(m: &Manifest) -> Vec<(String, ParamValue)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mold_graph::OutputRef;
 
     #[test]
     fn exit_codes_are_distinct_and_stable() {
@@ -755,10 +915,109 @@ mod tests {
             Exit::Recipe,
             Exit::Config,
             Exit::Io,
+            Exit::Consent,
         ]
         .map(Exit::code)
         .to_vec();
-        assert_eq!(codes, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    fn destination(node: &str) -> MsaDestination {
+        MsaDestination {
+            node: NodeId::new(node),
+            provider: "colabfold".into(),
+            endpoint: "https://api.colabfold.com".into(),
+        }
+    }
+
+    /// Product owner, 2026-11-30: refuse before anything is sent, and name both ways
+    /// forward.
+    #[test]
+    fn without_allow_network_the_run_is_refused_with_both_ways_forward() {
+        let mut err = Vec::new();
+        let fail = consent(&[destination("msa")], false, &mut err).expect_err("refused");
+        assert_eq!(fail.exit, Exit::Consent);
+        assert_eq!(fail.exit.code(), 6);
+        for want in [
+            "node `msa`",
+            "https://api.colabfold.com",
+            "Nothing was sent",
+            "--allow-network",
+            "provider = \"a3m\"",
+            "[node.msa.params]",
+        ] {
+            assert!(
+                fail.message.contains(want),
+                "{:?} should mention {want:?}",
+                fail.message
+            );
+        }
+        assert_eq!(err, b"", "the refusal is the error; `run` prints it once");
+    }
+
+    #[test]
+    fn with_allow_network_the_provider_and_endpoint_are_announced() {
+        let mut err = Vec::new();
+        consent(&[destination("msa")], true, &mut err).expect("allowed");
+        let text = String::from_utf8(err).expect("utf-8");
+        for want in [
+            "node `msa`",
+            "`colabfold`",
+            "https://api.colabfold.com",
+            "leaves this machine",
+        ] {
+            assert!(text.contains(want), "{text:?} should mention {want:?}");
+        }
+
+        // Nothing to say when nothing would leave, allowed or not.
+        for allowed in [true, false] {
+            let mut quiet = Vec::new();
+            consent(&[], allowed, &mut quiet).expect("nothing to announce or refuse");
+            assert_eq!(quiet, b"");
+        }
+    }
+
+    #[test]
+    fn targets_narrow_what_counts_as_leaving_this_machine() {
+        let mut graph = Graph::new();
+        for (id, kind) in [
+            ("receptor", "load_structure"),
+            ("msa", mold_nodes::kinds::MSA_QUERY),
+            ("gate", "pose_gate"),
+        ] {
+            graph.nodes.insert(NodeId::new(id), NodeData::new(kind));
+        }
+        graph
+            .nodes
+            .get_mut(&NodeId::new("msa"))
+            .expect("msa")
+            .inputs
+            .insert("sequence".into(), OutputRef::new("receptor", "sequence"));
+
+        assert_eq!(reachable(&graph, &[]), None, "no targets: everything cooks");
+        let only_msa = reachable(&graph, &[NodeId::new("msa")]).expect("targets");
+        assert!(
+            only_msa.contains(&NodeId::new("receptor")),
+            "and its inputs"
+        );
+        assert!(!only_msa.contains(&NodeId::new("gate")));
+        let only_gate = reachable(&graph, &[NodeId::new("gate")]).expect("targets");
+        assert!(
+            !only_gate.contains(&NodeId::new("msa")),
+            "a node that will not cook sends nothing"
+        );
+    }
+
+    #[test]
+    fn the_msa_cache_sits_beside_the_recipe() {
+        assert_eq!(
+            display(&msa_cache_dir(Path::new("recipes/egfr.toml"))),
+            "recipes/.mold-msa"
+        );
+        assert_eq!(
+            display(&msa_cache_dir(Path::new("egfr.toml"))),
+            "./.mold-msa"
+        );
     }
 
     #[test]

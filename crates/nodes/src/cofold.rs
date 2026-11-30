@@ -16,6 +16,13 @@
 //! honours it and never in this code. [`needs`](Processor::needs) comes from the same
 //! manifest, which is why the node is built with the [`Workers`] it will run against.
 //!
+//! **The `Msa` input is optional** (`NodeSpec::optional_broadcast_input`, graph #33).
+//! A graph with no MSA Query node still cooks, exactly as before and with exactly the
+//! same cache keys: an unconnected optional input contributes a `0xff`-tagged marker
+//! that a node without such a port never had. Connecting MSA Query therefore re-cooks
+//! this node and its dependants, and nothing else; disconnecting it returns to the
+//! earlier keys, which are still cache hits.
+//!
 //! **One ligand per item.** The protocol's `pose` event names no ligand
 //! (`docs/worker-protocol.md`), so a run whose SDF held several ligands could not be
 //! attributed. Load Ligands already generates one item per ligand; this node refuses
@@ -33,6 +40,7 @@ use mold_jobs::protocol::JobSpec;
 use mold_mol::{Arena, PoseId};
 
 use crate::data::{LigandSet, PoseSet, append_pose};
+use crate::msa::Msa;
 use crate::table::{self, PoseRow};
 
 pub const KIND: &str = "cofold";
@@ -41,6 +49,7 @@ pub const KIND: &str = "cofold";
 /// to a local process, WSL2 or an SSH host (ADR-0005).
 const LIGANDS: &str = "ligands.sdf";
 const RECEPTOR: &str = "receptor.cif";
+const MSA: &str = "msa.a3m";
 
 /// Runs a co-folding or docking worker, one ligand per item.
 #[derive(Debug, Clone, Default)]
@@ -143,6 +152,7 @@ impl Processor for CoFold {
         NodeSpec::new(KIND)
             .input("ligands", PortType::LigandSet)
             .broadcast_input("receptor", PortType::Structure)
+            .optional_broadcast_input("msa", PortType::Msa)
             .output("poses", PortType::PoseSet)
             .param(
                 ParamSpec::new("worker", "mock-cofold")
@@ -173,19 +183,34 @@ impl Processor for CoFold {
         mold_mol::io::write_file(&receptor, PoseId(0), ctx.run_dir.join(RECEPTOR))
             .map_err(|e| NodeError::msg(format!("cannot write {RECEPTOR}: {e}")))?;
 
-        let spec = JobSpec::new(ctx.item.to_string())
+        // The optional `msa` port: `None` is "no MSA node is connected", which is a
+        // graph that must still cook. Connected, the alignment is staged like any
+        // other input and named in the `JobSpec`; a worker that does not read it
+        // ignores the entry.
+        let msa: Option<&Msa> = ctx.inputs.opt_one_as("msa")?;
+        if let Some(msa) = msa {
+            std::fs::write(ctx.run_dir.join(MSA), msa.a3m.as_bytes())
+                .map_err(|e| NodeError::msg(format!("cannot write {MSA}: {e}")))?;
+        }
+
+        let mut spec = JobSpec::new(ctx.item.to_string())
             .input("ligands", LIGANDS)
             .input("receptor", RECEPTOR)
             .params(serde_json::json!({
                 "samples": ctx.params.int("samples")?,
                 "seed": ctx.params.int("seed")?,
             }));
+        if msa.is_some() {
+            spec = spec.input("msa", MSA);
+        }
         spec.validate().map_err(|e| NodeError::msg(e.to_string()))?;
-        Ok(Some(
-            CommandJob::new(ctx.params.str("worker")?, ctx.run_dir, spec.to_value())
-                .stage(LIGANDS)
-                .stage(RECEPTOR),
-        ))
+        let mut job = CommandJob::new(ctx.params.str("worker")?, ctx.run_dir, spec.to_value())
+            .stage(LIGANDS)
+            .stage(RECEPTOR);
+        if msa.is_some() {
+            job = job.stage(MSA);
+        }
+        Ok(Some(job))
     }
 
     /// Each `pose` event becomes one pose of the item's `PoseSet`, so observers see

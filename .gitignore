@@ -5,6 +5,8 @@
 # Run directories and node caches produced by the graph executor
 /runs/
 .mold-cache/
+# Alignments the MSA Query node fetched, cached beside the recipe (ADR-0014)
+.mold-msa/
 
 # Python workers
 __pycache__/

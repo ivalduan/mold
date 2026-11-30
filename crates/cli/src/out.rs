@@ -11,7 +11,7 @@
 //! | `LigandSet` | `.sdf` | one record per ligand, with its SDF data items |
 //! | `Sequence` | `.txt` | one line per item |
 //! | `Scalar` | `.txt` | one line per item |
-//! | `Msa` | — | no payload type in this build |
+//! | `Msa` | `.a3m` | the alignment as the provider returned it, one file per item |
 //!
 //! A node's items are concatenated **in item order** (`cofold[0]` before `cofold[1]`),
 //! and `pose_id` is renumbered across the merged set so that row *i* of the CSV is
@@ -28,7 +28,7 @@ use mold_graph::{Graph, ItemGraph, NodeId, PortType, Registry, Value};
 use mold_mol::pose_table::SCHEMA;
 use mold_mol::{Arena, PoseId};
 use mold_nodes::table::{self, PoseRow};
-use mold_nodes::{LigandSet, PoseSet};
+use mold_nodes::{LigandSet, Msa, PoseSet};
 use polars::prelude::DataFrame;
 
 /// One file a run wrote, and what is in it (for the report on stdout).
@@ -191,8 +191,20 @@ fn write_port(
                 what: count(text.lines().count(), "line"),
             });
         }
-        // No payload type in this build (`crates/nodes/CLAUDE.md`), so nothing to write.
-        PortType::Msa => {}
+        PortType::Msa => {
+            // The alignment as it came back, so "every intermediate is visible"
+            // (principle #3) holds for the one node whose result is somebody else's
+            // compute. One file per item; a node generates one item per sequence.
+            let alignments: Vec<&Msa> = values.iter().filter_map(|v| v.downcast_ref()).collect();
+            for (i, msa) in alignments.iter().enumerate() {
+                let path = dir.join(numbered(stem, i, alignments.len(), "a3m"));
+                std::fs::write(&path, msa.a3m.as_bytes())?;
+                written.push(Written {
+                    path,
+                    what: count(msa.depth, "sequence"),
+                });
+            }
+        }
     }
     Ok(())
 }
