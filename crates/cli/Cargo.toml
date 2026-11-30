@@ -21,6 +21,8 @@ mold-graph.workspace = true
 mold-recipe.workspace = true
 mold-nodes.workspace = true
 mold-jobs.workspace = true
+# The run wiring shared with the app: workers, executors, consent, run directory.
+mold-session.workspace = true
 # Writing artefacts needs the payload types the ports carry (`nodes` owns that
 # convention): mol arenas and polars pose tables. Both crates are already in the
 # domain band, so this is no new workspace dependency and no layering change.
