@@ -28,5 +28,10 @@ mold-mol.workspace = true
 polars.workspace = true
 clap.workspace = true
 
+[dev-dependencies]
+# The MSA consent tests answer as the ColabFold server does: a gzipped tar. The
+# `mold` binary under test does the inflating; this only has to produce one.
+flate2.workspace = true
+
 [lints]
 workspace = true

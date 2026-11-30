@@ -4393,6 +4393,7 @@ name = "mold-cli"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "flate2",
  "mold-graph",
  "mold-jobs",
  "mold-mol",
