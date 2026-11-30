@@ -29,7 +29,9 @@ use super::actions::*;
 use super::chrome;
 use super::viewport::ViewportPanel;
 use crate::document::{self, Document};
+use crate::outputs::{self, NotShown, Shown};
 use crate::runtime::{self, Cook, CookEvent, Summary};
+use polars::prelude::DataFrame;
 
 pub struct Workspace {
     host: Host,
@@ -42,7 +44,7 @@ pub struct Workspace {
     viewport: Entity<ViewportPanel>,
     /// The one selection bus; every panel connects to it, none owns it. Held here
     /// so it outlives every panel.
-    _hub: Entity<SelectionHub>,
+    hub: Entity<SelectionHub>,
     table: Entity<PoseTableView>,
     menu_bar: Entity<AppMenuBar>,
     /// What the canvas observers are attached to; replaced with the graph.
@@ -59,6 +61,8 @@ pub struct Workspace {
     run_generation: u64,
     /// The items of the last run that ended, for inspecting outputs.
     last_run: Option<ItemGraph>,
+    /// Which node the table shows, and how many rows.
+    table_source: Option<(NodeId, usize)>,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -94,8 +98,8 @@ impl Workspace {
         let registry = host.registry();
         let graph = cx.new(|_| GraphDoc::empty(registry.clone()));
         let canvas = cx.new(|cx| GraphCanvas::new(graph.clone(), cx));
-        let viewport = cx.new(|cx| ViewportPanel::new(window, cx));
         let hub = cx.new(|_| SelectionHub::new());
+        let viewport = cx.new(|cx| ViewportPanel::new(&hub, window, cx));
         let model = PoseTableModel::from_frame(&mold_mol::pose_table::empty())
             .expect("the empty pose table has the pose-table schema");
         let table = cx.new(|cx| PoseTableView::new(&hub, model, window, cx));
@@ -109,7 +113,7 @@ impl Workspace {
                 graph: graph.clone(),
                 canvas: canvas.clone(),
                 viewport,
-                _hub: hub,
+                hub,
                 table,
                 menu_bar,
                 observers: Vec::new(),
@@ -120,6 +124,7 @@ impl Workspace {
                 cook: None,
                 run_generation: 0,
                 last_run: None,
+                table_source: None,
             };
             this.adopt(graph, canvas, window, cx);
             this
@@ -153,10 +158,13 @@ impl Workspace {
         self.cook = None;
         self.last_run = None;
         self.run_generation += 1;
+        self.show_nothing(cx);
+        // The "→" in a node's header: show its output (product principle #3).
+        let this = cx.entity().downgrade();
         canvas.update(cx, |c, _| {
-            c.on_inspect(|id, _, _| {
-                // Inspecting a node's output needs a run; wired with the runtime.
-                eprintln!("mold-app: inspect `{id}`: run the graph first");
+            c.on_inspect(move |id, _, cx| {
+                let id = id.clone();
+                this.update(cx, |this, cx| this.inspect(&id, cx)).ok();
             });
         });
         self.observers = vec![
@@ -622,6 +630,7 @@ impl Workspace {
                     Ok(items) => {
                         let summary = Summary::of(&items);
                         self.last_run = Some(items);
+                        self.show_after_run(cx);
                         match (cancelled, summary.is_ok()) {
                             (true, _) => format!("run cancelled: {summary}"),
                             (false, true) => format!("ran: {summary}"),
@@ -665,11 +674,80 @@ impl Workspace {
         }
     }
 
+    // ---- showing outputs ----------------------------------------------------------------
+
+    /// After a run: show the end of the pose pipeline, if there is one.
+    fn show_after_run(&mut self, cx: &mut Context<Self>) {
+        let node = self.last_run.as_ref().and_then(|items| {
+            outputs::default_node(self.graph.read(cx).graph(), &self.registry, items)
+        });
+        if let Some(node) = node {
+            // A node with nothing to draw just leaves the panels as they are.
+            self.show_output(&node, cx).ok();
+        }
+    }
+
+    /// The canvas's inspect button: show `node`'s output, or say why not.
+    pub(super) fn inspect(&mut self, node: &NodeId, cx: &mut Context<Self>) {
+        if let Err(why) = self.show_output(node, cx) {
+            self.status = format!("`{node}`: {why}").into();
+            cx.notify();
+        }
+    }
+
+    fn show_output(&mut self, node: &NodeId, cx: &mut Context<Self>) -> Result<(), NotShown> {
+        let items = self.last_run.as_ref().ok_or(NotShown::NotCooked)?;
+        let shown = outputs::output_of(self.graph.read(cx).graph(), &self.registry, items, node)?;
+        let source = node.to_string();
+        match shown {
+            Shown::Poses(view) => {
+                self.set_table(Some(node), &view.table, cx);
+                self.viewport
+                    .update(cx, |v, cx| v.show_poses(&source, view, cx));
+            }
+            Shown::Structure(arena) => {
+                self.set_table(None, &mold_mol::pose_table::empty(), cx);
+                self.viewport
+                    .update(cx, |v, cx| v.show_structure(&source, arena, cx));
+            }
+            // A table alone: the 3D view keeps what it shows.
+            Shown::Table(frame) => self.set_table(Some(node), &frame, cx),
+        }
+        self.status = format!("showing `{node}`").into();
+        cx.notify();
+        Ok(())
+    }
+
+    fn set_table(&mut self, node: Option<&NodeId>, frame: &DataFrame, cx: &mut Context<Self>) {
+        let model = PoseTableModel::from_frame(frame).or_else(|e| {
+            eprintln!("mold-app: the pose table cannot show this frame: {e}");
+            PoseTableModel::from_frame(&mold_mol::pose_table::empty())
+        });
+        let Ok(model) = model else { return };
+        self.table_source = node.map(|n| (n.clone(), model.row_count()));
+        self.table.update(cx, |t, cx| t.set_model(model, cx));
+    }
+
+    /// The graph was replaced: nothing it showed belongs to the new one.
+    fn show_nothing(&mut self, cx: &mut Context<Self>) {
+        self.set_table(None, &mold_mol::pose_table::empty(), cx);
+        self.viewport.update(cx, |v, cx| v.clear(cx));
+    }
+
     // ---- for the self-test ------------------------------------------------------------
 
     pub(super) fn viewport_state(&self, cx: &App) -> (bool, Option<String>) {
         let v = self.viewport.read(cx);
         (v.is_ready(), v.failure().map(str::to_owned))
+    }
+
+    /// Publish a selection as a panel would (the table, a plot).
+    pub(super) fn select_for_test(&mut self, pose: u32, cx: &mut Context<Self>) {
+        let selection = mold_mol::Selection::single(mold_mol::PoseId(pose));
+        self.hub.update(cx, |h, cx| {
+            let panel = h.register("self-test");
+            h.publish(panel, selection, cx);
+        });
     }
 
     pub(super) fn facts(&self, cx: &App) -> super::self_test::Facts {
@@ -678,6 +756,9 @@ impl Workspace {
             nodes: self.graph.read(cx).graph().nodes.len(),
             modified: self.modified,
             status: self.status.to_string(),
+            scene: self.viewport.read(cx).scene_size(),
+            focused: self.viewport.read(cx).focused().map(|p| p.0),
+            table_rows: self.table_source.as_ref().map(|(_, rows)| *rows),
             badges: {
                 let doc = self.graph.read(cx);
                 doc.graph()
@@ -765,7 +846,14 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let graph_panel = self.graph_panel(cx);
-        let table_panel = chrome::panel("Poses", [], self.table.clone(), cx);
+        let table_title = match &self.table_source {
+            Some((node, rows)) => format!(
+                "Poses · {node} · {rows} {}",
+                if *rows == 1 { "row" } else { "rows" }
+            ),
+            None => "Poses".to_string(),
+        };
+        let table_panel = chrome::panel(table_title, [], self.table.clone(), cx);
         let status = self.status_bar(cx);
         let theme = cx.theme();
         div()

@@ -28,6 +28,8 @@ mold-ui-graph.workspace = true
 mold-ui-viewport.workspace = true
 mold-ui-panels.workspace = true
 mold-render.workspace = true
+# The pose table a panel shows is a polars frame (already in the tree through mol).
+polars.workspace = true
 
 # The window, like every UI crate's view, is built on Windows only for now
 # (ADR-0002/0003): Linux CI builds and tests the headless core with no system

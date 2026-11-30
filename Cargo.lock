@@ -4383,6 +4383,7 @@ dependencies = [
  "mold-ui-graph",
  "mold-ui-panels",
  "mold-ui-viewport",
+ "polars",
 ]
 
 [[package]]

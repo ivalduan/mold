@@ -1,48 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::*;
+use crate::test_support::{Scratch, cook_fixture, fixture_recipe_in, workers_dir};
 use mold_graph::NodeId;
 use mold_session::Host;
-
-fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn slashes(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("mold-app-rt-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        Self(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// `crates/cli`'s fixture recipe (receptor + ligand → mock co-fold → gate), copied
-/// into `dir` with its two fixture paths made absolute, so it runs from anywhere.
-fn fixture_recipe_in(dir: &Path) -> PathBuf {
-    let text =
-        std::fs::read_to_string(repo().join("crates/cli/tests/fixtures/egfr_mock_cofold.toml"))
-            .expect("the CLI's fixture recipe");
-    let text = text.replace(
-        "\"fixtures/",
-        &format!("\"{}/", slashes(&repo().join("fixtures"))),
-    );
-    let path = dir.join("egfr_mock_cofold.toml");
-    std::fs::write(&path, text).expect("written");
-    path
-}
 
 fn destination(node: &str) -> MsaDestination {
     MsaDestination {
@@ -89,7 +50,7 @@ fn a_saved_recipe_runs_beside_itself_and_an_untitled_one_in_its_own_directory() 
 fn the_app_runtime_writes_the_same_bytes_as_mold_run() {
     let tmp = Scratch::new("parity");
     let recipe = fixture_recipe_in(&tmp.0);
-    let workers = repo().join("workers");
+    let workers = workers_dir();
 
     // `mold run`, in process.
     let cli_out = tmp.0.join("cli-out");
@@ -117,34 +78,9 @@ fn the_app_runtime_writes_the_same_bytes_as_mold_run() {
     );
 
     // The app: open the document, prepare as the app does, cook on the thread.
-    let host = Host::discover(Some(&workers)).expect("the shipped manifests");
-    let registry = host.registry();
-    let (_, opened) = crate::document::Document::open(&recipe, &registry).expect("opened");
-    let mut opts = run_options(Some(&recipe), false);
-    opts.run_dir = Some(tmp.0.join("app-run"));
-    let mut notices = Vec::new();
-    let run = mold_session::prepare(&host, &opened.graph, &opts, &mut |n| notices.push(n))
-        .expect("prepared");
-    assert_eq!(
-        notices,
-        [],
-        "nothing leaves this machine, nothing to warn about"
-    );
-    let (graph, run_registry) = (run.graph.clone(), run.registry.clone());
-    let mut cook = Cook::start(run);
-    let events = cook.take_events().expect("events");
-    let mut observed = 0;
-    let items = loop {
-        match events.recv().expect("the cook ends with Done") {
-            CookEvent::Item(_) => observed += 1,
-            CookEvent::Done { result, warnings } => {
-                assert_eq!(warnings, Vec::<String>::new());
-                break result.expect("cooked");
-            }
-        }
-    };
-    assert!(observed > 0, "the badges were fed");
-    let summary = Summary::of(&items);
+    let cooked = cook_fixture(&tmp.0);
+    assert!(cooked.observed > 0, "the badges were fed");
+    let summary = Summary::of(&cooked.items);
     assert!(summary.is_ok(), "{summary}");
     assert_eq!(
         summary.cooked, summary.total,
@@ -152,9 +88,15 @@ fn the_app_runtime_writes_the_same_bytes_as_mold_run() {
     );
 
     let app_out = tmp.0.join("app-out");
-    let nodes = mold_cli::terminal_nodes(&graph);
-    let written =
-        mold_cli::write_outputs(&app_out, &graph, &run_registry, &items, &nodes).expect("written");
+    let nodes = mold_cli::terminal_nodes(&cooked.graph);
+    let written = mold_cli::write_outputs(
+        &app_out,
+        &cooked.graph,
+        &cooked.registry,
+        &cooked.items,
+        &nodes,
+    )
+    .expect("written");
     assert!(!written.is_empty());
     for w in &written {
         let name = w.path.file_name().expect("a file name");
@@ -171,7 +113,7 @@ fn the_app_runtime_writes_the_same_bytes_as_mold_run() {
 fn a_cancelled_cook_ends_and_says_so() {
     let tmp = Scratch::new("cancel");
     let recipe = fixture_recipe_in(&tmp.0);
-    let host = Host::discover(Some(&repo().join("workers"))).expect("manifests");
+    let host = Host::discover(Some(&workers_dir())).expect("manifests");
     let (_, opened) = crate::document::Document::open(&recipe, &host.registry()).expect("opened");
     let mut opts = run_options(Some(&recipe), false);
     opts.run_dir = Some(tmp.0.join("run"));

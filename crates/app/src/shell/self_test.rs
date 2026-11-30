@@ -89,6 +89,58 @@ pub fn run(cx: &mut Context<Workspace>, window: &mut Window) {
             if ran.modified {
                 failures.push("running the graph marked the document modified".into());
             }
+
+            // The run shows the end of the pose pipeline: the receptor plus one pose
+            // per row, in the 3D view and the table.
+            phase("outputs");
+            let shown = settle(&this, cx, &wait, |f| f.scene.is_some()).await;
+            println!("scene {:?}, table rows {:?}", shown.scene, shown.table_rows);
+            match (shown.scene, shown.table_rows) {
+                (Some((_, poses)), Some(rows)) if rows > 0 && poses == rows + 1 => {}
+                other => failures.push(format!(
+                    "after the run, expected the receptor + one pose per row: {other:?}"
+                )),
+            }
+
+            // Another panel selects row 1: the 3D view shows that pose alone.
+            phase("select");
+            this.update(cx, |this, cx| this.select_for_test(1, cx)).ok();
+            let selected = settle(&this, cx, &wait, |f| f.focused.is_some()).await;
+            if selected.focused != Some(1) {
+                failures.push(format!(
+                    "selecting row 1 focused {:?} in the 3D view",
+                    selected.focused
+                ));
+            }
+
+            // Inspect: a structure goes to the 3D view alone; a ligand set says why
+            // it is not drawn.
+            phase("inspect");
+            this.update(cx, |this, cx| {
+                this.inspect(&mold_graph::NodeId::new("receptor"), cx)
+            })
+            .ok();
+            let receptor = settle(&this, cx, &wait, |f| {
+                f.scene.is_some_and(|(_, poses)| poses == 1)
+            })
+            .await;
+            if receptor.scene.map(|s| s.1) != Some(1) || receptor.table_rows.is_some() {
+                failures.push(format!(
+                    "inspecting the receptor: scene {:?}, table {:?}",
+                    receptor.scene, receptor.table_rows
+                ));
+            }
+            this.update(cx, |this, cx| {
+                this.inspect(&mold_graph::NodeId::new("ligands"), cx)
+            })
+            .ok();
+            let ligands = this.update(cx, |this, cx| this.facts(cx)).expect("alive");
+            if !ligands.status.contains("not drawn") {
+                failures.push(format!(
+                    "inspecting a ligand set should say why: {:?}",
+                    ligands.status
+                ));
+            }
         }
 
         phase("save-as");
@@ -175,6 +227,27 @@ pub fn run(cx: &mut Context<Workspace>, window: &mut Window) {
     .detach();
 }
 
+/// The facts once `ready` holds, or after 5 s (the render thread answers
+/// asynchronously).
+async fn settle<W>(
+    this: &WeakEntity<Workspace>,
+    cx: &mut AsyncWindowContext,
+    wait: &W,
+    ready: impl Fn(&Facts) -> bool,
+) -> Facts
+where
+    W: Fn(u64) -> Task<()>,
+{
+    let started = Instant::now();
+    loop {
+        let facts = this.update(cx, |this, cx| this.facts(cx)).expect("alive");
+        if ready(&facts) || started.elapsed() > Duration::from_secs(5) {
+            return facts;
+        }
+        wait(50).await;
+    }
+}
+
 /// What the self-test checks after each step.
 #[derive(Debug, Clone)]
 pub struct Facts {
@@ -184,4 +257,10 @@ pub struct Facts {
     pub status: String,
     /// Each node's evaluation badge, in node-id order.
     pub badges: Vec<String>,
+    /// Atoms and poses on the GPU.
+    pub scene: Option<(u32, usize)>,
+    /// The table pose the 3D view shows alone.
+    pub focused: Option<u32>,
+    /// Rows in the pose table, when it shows a node.
+    pub table_rows: Option<usize>,
 }
