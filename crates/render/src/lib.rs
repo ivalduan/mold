@@ -10,9 +10,12 @@
 //!   poses, each in a representation and colour scheme; per-pose visibility
 //!   as draw ranges; a shared receptor drawn once under many poses.
 //! - [`Renderer`]: sphere and stick impostors (two triangles each, ray-cast
-//!   per fragment, exact depth) into a G-buffer, then lit with baked
-//!   ambient occlusion, shadows, silhouettes and depth cueing, and
-//!   accumulated over jittered samples while the view is still.
+//!   per fragment, exact depth), cartoon ribbons and molecular surfaces into
+//!   a G-buffer, then lit with baked ambient occlusion, shadows, silhouettes
+//!   and depth cueing; transparent surfaces composited over without
+//!   sorting; accumulated over jittered samples while the view is still.
+//! - [`surface`]: the solvent-excluded surface of a set of atoms, as a mesh;
+//!   [`secondary`]: three-state secondary structure for the cartoon.
 //! - [`Look`]: the lighting preset, silhouettes, fog and background.
 //! - [`pick`] / [`FrameTargets::read_id`]: GPU readback of the atom under a
 //!   pixel → `(PoseId, atom)`.
@@ -34,6 +37,7 @@ mod scene;
 pub mod secondary;
 mod shadow;
 mod style;
+pub mod surface;
 
 pub use bonds::{BOND_TOLERANCE, MIN_BOND_LENGTH, guess_bonds, guess_bonds_in};
 pub use camera::{BoundingSphere, OrbitCamera, Ray};
@@ -46,7 +50,7 @@ pub use renderer::{
 };
 pub use scene::{Scene, SceneError};
 pub use style::{
-    B_FACTOR_RAMP, CHAIN_PALETTE, LIGAND_CARBON, PLDDT_PALETTE, Radii, Representation,
-    SECONDARY_PALETTE, STICK_RADIUS, covalent_radius, element_color, element_srgb,
+    B_FACTOR_RAMP, CHAIN_PALETTE, LIGAND_CARBON, PLDDT_PALETTE, POCKET_SURFACE, Radii,
+    Representation, SECONDARY_PALETTE, STICK_RADIUS, covalent_radius, element_color, element_srgb,
     srgb_hex_to_linear, vdw_radius,
 };

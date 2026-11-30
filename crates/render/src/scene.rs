@@ -49,6 +49,8 @@ pub(crate) struct LayerUniform {
     /// x: sphere scale (of the vdW radius), y: minimum sphere radius,
     /// z: stick radius.
     radii: [f32; 4],
+    /// x: opacity.
+    material: [f32; 4],
 }
 
 pub(crate) const LAYER_UNIFORM_SIZE: u64 = size_of::<LayerUniform>() as u64;
@@ -63,6 +65,9 @@ pub(crate) struct GpuLayer {
     pose_atoms: Vec<Range<u32>>,
     pose_sticks: Vec<Range<u32>>,
     pose_trace: Vec<Range<u32>>,
+    pose_indices: Vec<Range<u32>>,
+    /// Surface layers: three vertex indices per triangle.
+    pub index_buffer: Option<wgpu::Buffer>,
     /// Cartoon layers: the trace records (re-oriented after a move) and
     /// their buffer.
     trace: Vec<[u32; 4]>,
@@ -75,6 +80,11 @@ impl GpuLayer {
     pub fn representation(&self) -> Representation {
         self.layer.style.representation
     }
+
+    /// Drawn in the transparent pass, not into the G-buffer or the shadows.
+    pub fn is_transparent(&self) -> bool {
+        self.layer.style.is_transparent()
+    }
 }
 
 /// One layer's draw calls: maximal runs of consecutive drawn poses, as
@@ -85,13 +95,14 @@ pub(crate) struct LayerRuns<'a> {
     pub runs: Vec<DrawRun>,
 }
 
-/// Atoms, sticks and cartoon segments drawn by one draw call each
-/// (layer-local ranges).
+/// Atoms, sticks, cartoon segments and surface indices drawn by one draw
+/// call each (layer-local ranges).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DrawRun {
     pub atoms: Range<u32>,
     pub sticks: Range<u32>,
     pub trace: Range<u32>,
+    pub indices: Range<u32>,
 }
 
 /// One arena's atoms on the GPU, drawn as layers. Holds no CPU copy of
@@ -239,13 +250,16 @@ impl Scene {
                     radii.stick_radius,
                     0.0,
                 ],
+                material: [layer.style.opacity, 0.0, 0.0, 0.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let atoms = storage(device, "layer atoms", &data.atoms);
         // A cartoon layer binds its trace records and their colours where
-        // the impostor layers bind sticks and atom colours.
+        // the impostor layers bind sticks and atom colours; a surface layer
+        // binds its vertices there.
         let cartoon = layer.style.representation.draws_cartoon();
+        let surface = layer.style.representation.draws_surface();
         let colors = if cartoon {
             storage(device, "trace colours", &data.trace_colors)
         } else {
@@ -262,9 +276,18 @@ impl Scene {
                 }),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             })
+        } else if surface {
+            storage(device, "surface vertices", &data.surface_vertices)
         } else {
             storage(device, "layer sticks", &data.sticks)
         };
+        let index_buffer = (surface && !data.surface_indices.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("surface indices"),
+                contents: bytemuck::cast_slice(&data.surface_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            })
+        });
         fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry {
                 binding,
@@ -298,6 +321,8 @@ impl Scene {
             pose_atoms: data.pose_atoms,
             pose_sticks: data.pose_sticks,
             pose_trace: data.pose_trace,
+            pose_indices: data.pose_indices,
+            index_buffer,
             trace_buffer: (cartoon && !data.trace.is_empty()).then_some(sticks),
             trace: data.trace,
         }
@@ -330,7 +355,8 @@ impl Scene {
     /// (e.g. superposition). The topology must be the one this scene was
     /// built from. Layers keep their atoms (a pocket is not re-taken) and
     /// the secondary structure is not re-assigned; cartoons follow the new
-    /// coordinates.
+    /// coordinates, and surfaces move with their atoms (each vertex keeps
+    /// its offset from its atom; [`Scene::set_layers`] recomputes them).
     pub fn update_positions(&mut self, queue: &wgpu::Queue, arena: &Arena) {
         assert_eq!(arena.atom_count(), self.atom_count as usize, "same arena");
         if self.atom_count > 0 {
@@ -413,9 +439,12 @@ impl Scene {
                 layer,
                 runs: draw_runs(
                     &self.drawn(layer),
-                    &layer.pose_atoms,
-                    &layer.pose_sticks,
-                    &layer.pose_trace,
+                    [
+                        &layer.pose_atoms,
+                        &layer.pose_sticks,
+                        &layer.pose_trace,
+                        &layer.pose_indices,
+                    ],
                 ),
             })
             .collect()
@@ -448,8 +477,8 @@ impl Scene {
     }
 
     /// Primitives drawn per pass (atoms and sticks where a layer draws them,
-    /// and a cartoon residue counted as 16 impostors' worth): what a shadow
-    /// pass costs.
+    /// a cartoon residue counted as 16 impostors' worth and 8 surface
+    /// triangles as one): what a shadow pass costs.
     pub fn drawn_impostors(&self) -> u32 {
         self.layer_runs()
             .iter()
@@ -466,26 +495,22 @@ impl Scene {
                     } else {
                         0
                     };
-                    (spheres + sticks + 16 * r.trace.len()) as u32
+                    (spheres + sticks + 16 * r.trace.len() + r.indices.len() / 24) as u32
                 })
             })
             .sum()
     }
 }
 
-fn draw_runs(
-    drawn: &[bool],
-    atoms: &[Range<u32>],
-    sticks: &[Range<u32>],
-    trace: &[Range<u32>],
-) -> Vec<DrawRun> {
+/// `ranges`: per pose, its atoms, sticks, trace records and surface indices.
+fn draw_runs(drawn: &[bool], ranges: [&[Range<u32>]; 4]) -> Vec<DrawRun> {
     let mut runs: Vec<DrawRun> = Vec::new();
     let mut previous_drawn = false;
     for (i, &shown) in drawn.iter().enumerate() {
-        let (atoms, sticks, trace) = (atoms[i].clone(), sticks[i].clone(), trace[i].clone());
+        let [atoms, sticks, trace, indices] = ranges.map(|r| r[i].clone());
         // A pose with nothing in this layer neither draws nor breaks a run:
         // its ranges are empty, so the runs on each side are contiguous.
-        if atoms.is_empty() && sticks.is_empty() && trace.is_empty() {
+        if atoms.is_empty() && sticks.is_empty() && trace.is_empty() && indices.is_empty() {
             continue;
         }
         if shown {
@@ -494,11 +519,13 @@ fn draw_runs(
                     run.atoms.end = atoms.end;
                     run.sticks.end = sticks.end;
                     run.trace.end = trace.end;
+                    run.indices.end = indices.end;
                 }
                 _ => runs.push(DrawRun {
                     atoms,
                     sticks,
                     trace,
+                    indices,
                 }),
             }
         }
@@ -546,12 +573,14 @@ mod tests {
             atoms,
             sticks,
             trace: 0..0,
+            indices: 0..0,
         }
     }
 
-    /// `draw_runs` with no cartoon.
+    /// `draw_runs` with no cartoon or surface.
     fn runs_of(drawn: &[bool], atoms: &[Range<u32>], sticks: &[Range<u32>]) -> Vec<DrawRun> {
-        draw_runs(drawn, atoms, sticks, &vec![0..0; atoms.len()])
+        let none = vec![0..0; atoms.len()];
+        draw_runs(drawn, [atoms, sticks, &none, &none])
     }
 
     #[test]

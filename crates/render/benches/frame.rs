@@ -5,7 +5,8 @@
 //! over a shared receptor** (`shared/…`: pose 0's polymer drawn once in the
 //! named representation, every pose's ligand in ball & stick; `shared/preset`
 //! is `preset::shared_receptor`: cartoon, pocket side chains around all 500
-//! ligands, the ligands). Full
+//! ligands, the ligands; `shared/pocket` is `preset::shared_pocket`, the same
+//! with the receptor's transparent pocket surface). Full
 //! complexes side by side (`grid/…`) and superimposed (`superimposed/…`)
 //! are measured too; the second is shown on demand and not held to the
 //! budget.
@@ -88,6 +89,7 @@ fn frame(c: &mut Criterion) {
     let spheres = Representation::SpaceFilling;
     let sticks = Representation::Sticks;
     let cartoon = Representation::Cartoon;
+    let surface = Representation::Surface;
     let shared = |receptor: Representation| {
         vec![
             Layer::new(AtomSet::Polymer, Style::element(receptor)).only(PoseId(0)),
@@ -127,6 +129,8 @@ fn frame(c: &mut Criterion) {
             vec![
                 ("Cartoon", shared(cartoon)),
                 ("preset", preset::shared_receptor(PoseId(0))),
+                ("Surface", shared(surface)),
+                ("pocket", preset::shared_pocket(PoseId(0))),
                 ("Sticks", shared(sticks)),
                 ("BallAndStick", shared(ball)),
                 ("SpaceFilling", shared(spheres)),

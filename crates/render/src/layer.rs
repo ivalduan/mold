@@ -15,6 +15,13 @@
 //! structure ([`crate::secondary`]): one small record per residue (CA, O, C,
 //! state, fragment ends), and the ribbon is built on the GPU from them.
 //!
+//! A [`Representation::Surface`] layer draws the solvent-excluded surface
+//! ([`crate::surface`]) of the molecules its atoms belong to, computed once
+//! per scene and molecule and kept; only the patches whose atoms are the
+//! layer's are drawn, so a pocket layer shows the receptor's surface around
+//! the pocket. With [`Style::opacity`] below 1 it is transparent
+//! (order-independent, see the renderer).
+//!
 //! Bonds come from `mold-mol` (SDF bond blocks, with their orders); a pose
 //! that has none (PDB, mmCIF) gets distance-guessed single bonds
 //! ([`crate::guess_bonds_in`]). Double, triple and aromatic bonds are drawn
@@ -24,7 +31,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use glam::Vec3;
 use mold_mol::{Arena, Bond, BondOrder, Element, PoseId};
@@ -33,9 +40,10 @@ use crate::bonds::guess_bonds_in;
 use crate::camera::BoundingSphere;
 use crate::secondary::{SecondaryStructure, assign};
 use crate::style::{
-    B_FACTOR_RAMP, CHAIN_PALETTE, LIGAND_CARBON, PLDDT_PALETTE, Representation, SECONDARY_PALETTE,
-    element_srgb,
+    B_FACTOR_RAMP, CHAIN_PALETTE, LIGAND_CARBON, PLDDT_PALETTE, POCKET_SURFACE, Representation,
+    SECONDARY_PALETTE, element_srgb,
 };
+use crate::surface::{Mesh, molecular_surface};
 
 /// What kind of molecule an atom belongs to (by its residue).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -104,6 +112,12 @@ pub enum AtomSet {
     PocketSideChains {
         radius: f32,
     },
+    /// Polymer atoms (not whole residues) within `radius` Å of a ligand
+    /// atom of any pose: the atoms lining the pocket. As a
+    /// [`Representation::Surface`], the pocket's surface.
+    PocketLining {
+        radius: f32,
+    },
     /// Explicit global atom indices (any order; duplicates are ignored).
     Atoms(Arc<[u32]>),
 }
@@ -147,6 +161,9 @@ pub struct Style {
     /// Colour only carbons by [`Style::color`]; every other element keeps its
     /// element colour (the usual "carbons by chain" figure).
     pub heteroatoms_by_element: bool,
+    /// 1 is opaque. Below 1 a [`Representation::Surface`] is drawn
+    /// transparent (the other representations are always opaque).
+    pub opacity: f32,
 }
 
 impl Style {
@@ -156,6 +173,7 @@ impl Style {
             representation,
             color: ColorScheme::Element,
             heteroatoms_by_element: false,
+            opacity: 1.0,
         }
     }
 
@@ -165,6 +183,7 @@ impl Style {
             representation,
             color,
             heteroatoms_by_element: true,
+            opacity: 1.0,
         }
     }
 
@@ -174,7 +193,19 @@ impl Style {
             representation,
             color,
             heteroatoms_by_element: false,
+            opacity: 1.0,
         }
+    }
+
+    /// The same style at `opacity` (clamped to 0–1).
+    pub const fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Drawn transparent: a surface with opacity below 1.
+    pub fn is_transparent(&self) -> bool {
+        self.representation.draws_surface() && self.opacity < 1.0
     }
 }
 
@@ -262,6 +293,64 @@ pub mod preset {
         ]
     }
 
+    /// The molecular surface of the polymer coloured by chain, ligands in
+    /// ball & stick with amber carbons, ions as spheres.
+    pub fn surface() -> Vec<Layer> {
+        vec![
+            Layer::new(
+                AtomSet::Polymer,
+                Style::uniform(Representation::Surface, ColorScheme::Chain),
+            ),
+            Layer::new(
+                AtomSet::Ligand,
+                Style::carbons(
+                    Representation::BallAndStick,
+                    ColorScheme::Uniform(LIGAND_CARBON),
+                ),
+            ),
+            Layer::new(AtomSet::Ions, Style::element(Representation::SpaceFilling)),
+        ]
+    }
+
+    /// The opacity of the pocket surface in [`pocket`] and
+    /// [`shared_pocket`].
+    pub const POCKET_SURFACE_OPACITY: f32 = 0.5;
+
+    /// How far from a ligand the pocket surface in [`pocket`] and
+    /// [`shared_pocket`] reaches, Å (it fades out over its last
+    /// [`SURFACE_FADE`]).
+    pub const POCKET_SURFACE_RADIUS: f32 = 6.0;
+
+    /// The receptor's surface lining the pocket, transparent.
+    fn pocket_surface() -> Layer {
+        Layer::new(
+            AtomSet::PocketLining {
+                radius: POCKET_SURFACE_RADIUS,
+            },
+            Style::uniform(
+                Representation::Surface,
+                ColorScheme::Uniform(POCKET_SURFACE),
+            )
+            .with_opacity(POCKET_SURFACE_OPACITY),
+        )
+    }
+
+    /// A binding site: [`complex`] with the receptor's surface around the
+    /// pocket, transparent, so the ligand shows in its pocket.
+    pub fn pocket() -> Vec<Layer> {
+        let mut layers = complex();
+        layers.push(pocket_surface());
+        layers
+    }
+
+    /// [`shared_receptor`] with the receptor's pocket surface (around every
+    /// pose's ligand), transparent and drawn once.
+    pub fn shared_pocket(receptor: PoseId) -> Vec<Layer> {
+        let mut layers = shared_receptor(receptor);
+        layers.push(pocket_surface().only(receptor));
+        layers
+    }
+
     /// Many poses over one receptor: the cartoon, pocket side chains and
     /// ions of `receptor` drawn once, and the ligands of every shown pose
     /// (the pocket is around all of them). Works for a receptor pose plus
@@ -295,13 +384,30 @@ pub mod preset {
 }
 
 /// What every layer is built from: bonds, atom classes and secondary
-/// structure of the whole arena, taken once per scene.
+/// structure of the whole arena, taken once per scene; and the molecular
+/// surfaces computed so far, kept for the scene's life.
 #[derive(Debug, Default)]
 pub(crate) struct Context {
     pub topology: Topology,
     pub classes: Vec<AtomClass>,
     /// Per residue.
     pub secondary: Vec<SecondaryStructure>,
+    /// By (pose, [`envelope`]).
+    surfaces: Mutex<HashMap<(usize, u32), Arc<Mesh>>>,
+}
+
+/// The [`envelope`] of a pose's polymer.
+const POLYMER_ENVELOPE: u32 = u32::MAX;
+
+/// The molecule whose surface an atom is on: its pose's polymer
+/// ([`POLYMER_ENVELOPE`]), its own residue (ligands and ions, by residue
+/// index), or none (water).
+fn envelope(arena: &Arena, classes: &[AtomClass], atom: usize) -> Option<u32> {
+    match classes[atom] {
+        AtomClass::Polymer => Some(POLYMER_ENVELOPE),
+        AtomClass::Water => None,
+        AtomClass::Ligand | AtomClass::Ion => Some(arena.residue_indices()[atom]),
+    }
 }
 
 impl Context {
@@ -310,7 +416,44 @@ impl Context {
             topology: Topology::from_arena(arena),
             classes: classify(arena),
             secondary: assign(arena),
+            surfaces: Mutex::default(),
         }
+    }
+
+    /// The molecular surface of one [`envelope`] of pose `pose`, computed
+    /// the first time it is asked for.
+    pub fn surface(&self, arena: &Arena, pose: usize, envelope: u32) -> Arc<Mesh> {
+        let key = (pose, envelope);
+        let cached = |surfaces: &Mutex<HashMap<(usize, u32), Arc<Mesh>>>| {
+            surfaces
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned()
+        };
+        if let Some(mesh) = cached(&self.surfaces) {
+            return mesh;
+        }
+        let atoms: Vec<u32> = if envelope == POLYMER_ENVELOPE {
+            arena.poses()[pose]
+                .atoms
+                .clone()
+                .filter(|&a| self.classes[a] == AtomClass::Polymer)
+                .map(|a| a as u32)
+                .collect()
+        } else {
+            arena.residues()[envelope as usize]
+                .atoms
+                .clone()
+                .map(|a| a as u32)
+                .collect()
+        };
+        let mesh = Arc::new(molecular_surface(arena, &atoms));
+        self.surfaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, mesh.clone());
+        mesh
     }
 }
 
@@ -495,6 +638,15 @@ pub(crate) struct LayerData {
     pub pose_atoms: Vec<Range<u32>>,
     pub pose_sticks: Vec<Range<u32>>,
     pub pose_trace: Vec<Range<u32>>,
+    /// Surface layers: per vertex, `[offset x, y, z, layer-local atom,
+    /// normal x, y, z, fade]` (floats as bits): the vertex is drawn at its
+    /// atom's position plus the offset, so it follows the atom; `fade` (0–1)
+    /// thins a transparent patch towards its edge ([`SURFACE_FADE`]).
+    pub surface_vertices: Vec<[u32; 8]>,
+    /// Three per triangle, into `surface_vertices`.
+    pub surface_indices: Vec<u32>,
+    /// Per pose of the arena: its run of `surface_indices`.
+    pub pose_indices: Vec<Range<u32>>,
 }
 
 /// The flag bits of a cartoon trace record, read by `cartoon.wgsl`.
@@ -532,6 +684,7 @@ impl LayerData {
             pose_atoms: vec![0..0; arena.pose_count()],
             pose_sticks: vec![0..0; arena.pose_count()],
             pose_trace: vec![0..0; arena.pose_count()],
+            pose_indices: vec![0..0; arena.pose_count()],
             ..Default::default()
         };
         let mut local: HashMap<u32, u32> = HashMap::new();
@@ -570,6 +723,12 @@ impl LayerData {
                 }
             }
             data.pose_trace[p] = trace_start..data.trace.len() as u32;
+
+            let index_start = data.surface_indices.len() as u32;
+            if layer.style.representation.draws_surface() {
+                surface_patches(arena, context, p, &local, &mut data);
+            }
+            data.pose_indices[p] = index_start..data.surface_indices.len() as u32;
             local.clear();
         }
         orient_trace(&mut data.trace, arena.positions());
@@ -593,6 +752,126 @@ impl LayerData {
             })
             .collect()
     }
+}
+
+/// How far in from a surface patch's edge a transparent patch fades in,
+/// along the surface, Å: a pocket's surface ends softly.
+pub const SURFACE_FADE: f32 = 2.0;
+
+/// Appends the surface of every molecule the layer's atoms of pose `pose`
+/// are on (`local`: global → layer-local atom), keeping the triangles whose
+/// three vertices belong to the layer's atoms, each vertex with its fade:
+/// its distance along the kept triangles' edges from the nearest vertex
+/// also on a dropped triangle, over [`SURFACE_FADE`] and smoothed.
+fn surface_patches(
+    arena: &Arena,
+    context: &Context,
+    pose: usize,
+    local: &HashMap<u32, u32>,
+    data: &mut LayerData,
+) {
+    let mut envelopes: Vec<u32> = local
+        .keys()
+        .filter_map(|&a| envelope(arena, &context.classes, a as usize))
+        .collect();
+    envelopes.sort_unstable();
+    envelopes.dedup();
+    let positions = arena.positions();
+    for e in envelopes {
+        let mesh = context.surface(arena, pose, e);
+        let kept: Vec<bool> = mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                t.iter()
+                    .all(|&v| local.contains_key(&mesh.atoms[v as usize]))
+            })
+            .collect();
+        let fade = patch_fade(&mesh, &kept);
+        let mut remap = vec![u32::MAX; mesh.positions.len()];
+        for (triangle, _) in mesh.triangles.iter().zip(&kept).filter(|(_, k)| **k) {
+            for &v in triangle {
+                let v = v as usize;
+                if remap[v] == u32::MAX {
+                    remap[v] = data.surface_vertices.len() as u32;
+                    let atom = mesh.atoms[v];
+                    let offset = mesh.positions[v] - Vec3::from(positions[atom as usize]);
+                    let n = mesh.normals[v];
+                    data.surface_vertices.push([
+                        offset.x.to_bits(),
+                        offset.y.to_bits(),
+                        offset.z.to_bits(),
+                        local[&atom],
+                        n.x.to_bits(),
+                        n.y.to_bits(),
+                        n.z.to_bits(),
+                        fade[v].to_bits(),
+                    ]);
+                }
+                data.surface_indices.push(remap[v]);
+            }
+        }
+    }
+}
+
+/// Per vertex of `mesh`: 1 deep inside the patch of `kept` triangles,
+/// easing to 0 at its edge ([`surface_patches`]). A whole surface has no
+/// edge: all 1.
+fn patch_fade(mesh: &Mesh, kept: &[bool]) -> Vec<f32> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let count = mesh.positions.len();
+    let mut in_kept = vec![false; count];
+    let mut in_dropped = vec![false; count];
+    for (t, &k) in mesh.triangles.iter().zip(kept) {
+        for &v in t {
+            if k {
+                in_kept[v as usize] = true;
+            } else {
+                in_dropped[v as usize] = true;
+            }
+        }
+    }
+    // Edges of kept triangles, as an adjacency list.
+    let mut neighbours: Vec<Vec<u32>> = vec![Vec::new(); count];
+    for (t, _) in mesh.triangles.iter().zip(kept).filter(|(_, k)| **k) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            neighbours[a as usize].push(b);
+            neighbours[b as usize].push(a);
+        }
+    }
+    // Dijkstra from the edge, in hundredths of an ångström, out to the fade.
+    let limit = (SURFACE_FADE * 100.0) as u32;
+    let mut distance = vec![u32::MAX; count];
+    let mut heap = BinaryHeap::new();
+    for v in 0..count {
+        if in_kept[v] && in_dropped[v] {
+            distance[v] = 0;
+            heap.push(Reverse((0u32, v as u32)));
+        }
+    }
+    while let Some(Reverse((d, v))) = heap.pop() {
+        if d > distance[v as usize] || d >= limit {
+            continue;
+        }
+        for &w in &neighbours[v as usize] {
+            let step = (mesh.positions[v as usize].distance(mesh.positions[w as usize]) * 100.0)
+                .round() as u32;
+            let next = d + step.max(1);
+            if next < distance[w as usize] {
+                distance[w as usize] = next;
+                heap.push(Reverse((next, w)));
+            }
+        }
+    }
+    distance
+        .iter()
+        .map(|&d| {
+            let t = (d as f32 / limit as f32).min(1.0);
+            t * t * (3.0 - 2.0 * t)
+        })
+        .collect()
 }
 
 /// The cartoon records of pose `pose`: its polymer residues whose CA is
@@ -726,6 +1005,10 @@ fn membership<'a>(
             let pocket = pocket_atoms(arena, classes, *radius, poses);
             Box::new(move |atom| pocket.contains(&(atom as u32)))
         }
+        AtomSet::PocketLining { radius } => {
+            let lining = lining_atoms(arena, classes, *radius, poses);
+            Box::new(move |atom| lining.contains(&(atom as u32)))
+        }
         AtomSet::PocketSideChains { radius } => {
             let pocket = pocket_atoms(arena, classes, *radius, poses);
             let names = arena.atom_names();
@@ -744,9 +1027,55 @@ fn pocket_atoms(
     radius: f32,
     poses: &[usize],
 ) -> HashSet<u32> {
+    let near = near_ligand(arena, classes, radius);
+    let positions = arena.positions();
+    let mut pocket = HashSet::new();
+    for &p in poses {
+        let pose = &arena.poses()[p];
+        for residue in &arena.residues()[pose.residues.clone()] {
+            let atoms = residue.atoms.clone();
+            if atoms.clone().all(|a| classes[a] != AtomClass::Polymer) {
+                continue;
+            }
+            if atoms.clone().any(|a| near(positions[a])) {
+                pocket.extend(
+                    atoms
+                        .filter(|&a| classes[a] == AtomClass::Polymer)
+                        .map(|a| a as u32),
+                );
+            }
+        }
+    }
+    pocket
+}
+
+/// Polymer atoms, in `poses`, within `radius` of any ligand atom of any
+/// pose.
+fn lining_atoms(
+    arena: &Arena,
+    classes: &[AtomClass],
+    radius: f32,
+    poses: &[usize],
+) -> HashSet<u32> {
+    let near = near_ligand(arena, classes, radius);
+    let positions = arena.positions();
+    poses
+        .iter()
+        .flat_map(|&p| arena.poses()[p].atoms.clone())
+        .filter(|&a| classes[a] == AtomClass::Polymer && near(positions[a]))
+        .map(|a| a as u32)
+        .collect()
+}
+
+/// Whether a point is within `radius` of any ligand atom of the arena.
+fn near_ligand<'a>(
+    arena: &'a Arena,
+    classes: &[AtomClass],
+    radius: f32,
+) -> impl Fn([f32; 3]) -> bool + 'a {
     let positions = arena.positions();
     let radius = radius.max(0.1);
-    let cell = |p: [f32; 3]| {
+    let cell = move |p: [f32; 3]| {
         [
             (p[0] / radius).floor() as i32,
             (p[1] / radius).floor() as i32,
@@ -761,7 +1090,7 @@ fn pocket_atoms(
     {
         grid.entry(cell(positions[i])).or_default().push(i as u32);
     }
-    let near = |p: [f32; 3]| {
+    move |p: [f32; 3]| {
         let k = cell(p);
         let r2 = radius * radius;
         for dx in -1..=1 {
@@ -782,28 +1111,7 @@ fn pocket_atoms(
             }
         }
         false
-    };
-    let mut pocket = HashSet::new();
-    if grid.is_empty() {
-        return pocket;
     }
-    for &p in poses {
-        let pose = &arena.poses()[p];
-        for residue in &arena.residues()[pose.residues.clone()] {
-            let atoms = residue.atoms.clone();
-            if atoms.clone().all(|a| classes[a] != AtomClass::Polymer) {
-                continue;
-            }
-            if atoms.clone().any(|a| near(positions[a])) {
-                pocket.extend(
-                    atoms
-                        .filter(|&a| classes[a] == AtomClass::Polymer)
-                        .map(|a| a as u32),
-                );
-            }
-        }
-    }
-    pocket
 }
 
 /// sRGB `0xRRGGBB` → RGBA8 with R in the low byte (`unpack4x8unorm` order).
@@ -1270,5 +1578,143 @@ mod tests {
             }];
             assert_eq!(color, pack(expected));
         }
+    }
+
+    /// The pocket's lining: exactly the polymer atoms within the radius of
+    /// a ligand atom, a subset of the pocket's whole residues.
+    #[test]
+    fn the_pocket_lining_is_the_polymer_atoms_near_a_ligand() {
+        let arena = reference();
+        let classes = classify(&arena);
+        let radius = 4.0;
+        let lining = build(
+            &arena,
+            &Layer::new(
+                AtomSet::PocketLining { radius },
+                Style::element(Representation::Sticks),
+            ),
+        );
+        let positions = arena.positions();
+        let ligand: Vec<Vec3> = (0..arena.atom_count())
+            .filter(|&a| classes[a] == AtomClass::Ligand)
+            .map(|a| Vec3::from(positions[a]))
+            .collect();
+        let expected: Vec<u32> = (0..arena.atom_count())
+            .filter(|&a| {
+                classes[a] == AtomClass::Polymer
+                    && ligand
+                        .iter()
+                        .any(|l| l.distance(Vec3::from(positions[a])) <= radius)
+            })
+            .map(|a| a as u32)
+            .collect();
+        assert!(expected.len() > 30, "{}", expected.len());
+        assert_eq!(lining.atoms, expected);
+        let pocket = build(
+            &arena,
+            &Layer::new(
+                AtomSet::Pocket { radius },
+                Style::element(Representation::Sticks),
+            ),
+        );
+        assert!(lining.atoms.iter().all(|a| pocket.atoms.contains(a)));
+        assert!(lining.atoms.len() < pocket.atoms.len());
+    }
+
+    fn surface_layer(atoms: AtomSet) -> Layer {
+        Layer::new(
+            atoms,
+            Style::element(Representation::Surface).with_opacity(0.5),
+        )
+    }
+
+    /// A surface layer draws the part of its molecules' surface whose
+    /// vertices belong to its atoms: the polymer's whole (closed, no edge to
+    /// fade), or the patch lining the pocket (a subset, fading out at its
+    /// edge). Vertices sit at their atom plus an offset of at most the atom's
+    /// radius and a probe's.
+    #[test]
+    fn surface_layers_draw_the_patches_of_their_atoms() {
+        let arena = reference();
+        let context = Context::new(&arena);
+        let whole = LayerData::build(&arena, &context, &surface_layer(AtomSet::Polymer));
+        let lining = LayerData::build(
+            &arena,
+            &context,
+            &surface_layer(AtomSet::PocketLining { radius: 6.0 }),
+        );
+        for data in [&whole, &lining] {
+            assert!(!data.surface_indices.is_empty());
+            assert_eq!(data.surface_indices.len() % 3, 0);
+            assert_eq!(data.pose_indices[0], 0..data.surface_indices.len() as u32);
+            assert!(
+                data.surface_indices
+                    .iter()
+                    .all(|&i| (i as usize) < data.surface_vertices.len())
+            );
+            for v in &data.surface_vertices {
+                assert!((v[3] as usize) < data.atoms.len());
+                let offset = Vec3::new(
+                    f32::from_bits(v[0]),
+                    f32::from_bits(v[1]),
+                    f32::from_bits(v[2]),
+                );
+                assert!(offset.length() < 2.0 + 1.4 + 0.1, "{offset}");
+                let normal = Vec3::new(
+                    f32::from_bits(v[4]),
+                    f32::from_bits(v[5]),
+                    f32::from_bits(v[6]),
+                );
+                assert!((normal.length() - 1.0).abs() < 1e-3);
+            }
+        }
+        let fade = |data: &LayerData| -> Vec<f32> {
+            data.surface_vertices
+                .iter()
+                .map(|v| f32::from_bits(v[7]))
+                .collect()
+        };
+        assert!(fade(&whole).iter().all(|&f| f == 1.0));
+        let lining_fade = fade(&lining);
+        assert!(lining_fade.contains(&0.0));
+        assert!(lining_fade.contains(&1.0));
+        assert!(lining.surface_indices.len() * 4 < whole.surface_indices.len());
+        // The lining's vertices are the whole surface's vertices on its atoms.
+        let on_lining = whole
+            .surface_vertices
+            .iter()
+            .filter(|v| lining.atoms.contains(&whole.atoms[v[3] as usize]))
+            .count();
+        assert!(lining.surface_vertices.len() <= on_lining);
+        assert!(lining.surface_vertices.len() * 10 > on_lining * 8);
+        // Ligands get their own surface; water none.
+        let ligand = LayerData::build(&arena, &context, &surface_layer(AtomSet::Ligand));
+        assert!(!ligand.surface_indices.is_empty());
+    }
+
+    /// A molecule's surface is computed once per scene, whatever layers use it.
+    #[test]
+    fn surfaces_are_computed_once_per_scene() {
+        let arena = reference();
+        let context = Context::new(&arena);
+        let first = context.surface(&arena, 0, POLYMER_ENVELOPE);
+        LayerData::build(&arena, &context, &surface_layer(AtomSet::Polymer));
+        LayerData::build(
+            &arena,
+            &context,
+            &surface_layer(AtomSet::PocketLining { radius: 6.0 }),
+        );
+        assert!(Arc::ptr_eq(
+            &first,
+            &context.surface(&arena, 0, POLYMER_ENVELOPE)
+        ));
+        // Not on layers of other representations.
+        let other = Context::new(&arena);
+        LayerData::build(
+            &arena,
+            &other,
+            &Layer::new(AtomSet::Polymer, Style::element(Representation::Cartoon)),
+        );
+        assert!(other.surfaces.lock().unwrap().is_empty());
     }
 }

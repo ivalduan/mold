@@ -6,11 +6,17 @@
 //!    occlusion maps, a few directions per frame ([`crate::shadow`]).
 //! 2. **Key shadow** (only with [`Lighting::Full`](crate::Lighting::Full),
 //!    when the view changed): depth-only from the key light.
-//! 3. **Geometry**: the impostors and cartoons into a G-buffer: view-space
-//!    normal, albedo, atom id (kept for picking), depth.
-//! 4. **Lighting**: full screen. Occlusion, key and fill light, tone mapping,
-//!    silhouettes, depth cueing, then blended into an accumulation buffer.
-//! 5. **Present**: the accumulation buffer into the caller's colour target.
+//! 3. **Geometry**: the impostors, cartoons and opaque surfaces into a
+//!    G-buffer: view-space normal, albedo, atom id (kept for picking), depth.
+//! 4. **Transparent surfaces** (only if a layer has some): lit as they are
+//!    drawn, depth-tested against the G-buffer, into two targets for weighted
+//!    blended order-independent transparency: the weighted sum of their
+//!    premultiplied colours, and the product of their transparencies. No
+//!    sorting, any number of layers; they cast no shadows and are not picked.
+//! 5. **Lighting**: full screen. Occlusion, key and fill light, tone mapping,
+//!    silhouettes, depth cueing, the transparent surfaces composited over,
+//!    then blended into an accumulation buffer.
+//! 6. **Present**: the accumulation buffer into the caller's colour target.
 //!
 //! A still view converges: every repeated frame with the same inputs is a
 //! new sub-pixel-jittered sample averaged into the last, up to
@@ -37,6 +43,10 @@ const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// sRGB-encoded storage keeps dark albedos from banding.
 const ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Transparent surfaces: Σ w·α·colour and Σ w·α.
+const TRANSPARENT_SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Transparent surfaces: Π (1 − α).
+const TRANSPARENT_REVEAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
 /// The background, linear RGB.
 pub const DEFAULT_CLEAR: [f32; 3] = DEFAULT_BACKGROUND;
@@ -53,11 +63,11 @@ const FILL_DIR: Vec3 = Vec3::new(0.5, -0.3, 0.8);
 /// fans of `RING` triangles for the caps (`cartoon.wgsl`).
 const CARTOON_VERTICES: u32 = 8 * 12 * 6 + 2 * 12 * 3;
 
-/// Pushes the cartoon's shadow-map depth away from the light (reversed Z:
-/// negative), more where a face is at a grazing angle to it, against acne
-/// on the flat ribbon faces. The impostors write their own depth, which
-/// hardware bias does not touch.
-const CARTOON_SHADOW_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
+/// Pushes the shadow-map depth of triangles (cartoons, surfaces) away from
+/// the light (reversed Z: negative), more where a face is at a grazing angle
+/// to it, against acne on flat faces. The impostors write their own depth,
+/// which hardware bias does not touch.
+const TRIANGLE_SHADOW_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
     constant: -2,
     slope_scale: -2.0,
     clamp: 0.0,
@@ -106,11 +116,14 @@ struct ShadingUniform {
     fog_outline: [f32; 4],
     viewport: [f32; 4],
     jitter: [f32; 4],
+    frame: [f32; 4],
 }
 
 /// How far an occlusion lookup moves across its direction on accumulation
 /// samples after the first, Å: the penumbra of each baked direction.
 const OCCLUSION_PENUMBRA: f32 = 0.9;
+/// The same for the key light's shadow, Å: a small area light.
+const KEY_PENUMBRA: f32 = 0.6;
 
 /// Everything about one frame that is not the scene or the targets. What is
 /// drawn, and in which representation, is the scene's
@@ -131,6 +144,17 @@ impl FrameParams {
             look: Look::default(),
         }
     }
+}
+
+/// Which pass [`Renderer::draw_layers`] draws for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawPass {
+    /// Opaque layers into the G-buffer.
+    Geometry,
+    /// Opaque layers, depth only.
+    Shadow,
+    /// Transparent layers.
+    Transparent,
 }
 
 /// What a frame's accumulation is valid for: any change starts over.
@@ -163,12 +187,17 @@ pub struct Renderer {
     sphere_depth: wgpu::RenderPipeline,
     stick_depth: wgpu::RenderPipeline,
     cartoon_depth: wgpu::RenderPipeline,
+    surface: wgpu::RenderPipeline,
+    surface_depth: wgpu::RenderPipeline,
+    surface_transparent: wgpu::RenderPipeline,
     light: wgpu::RenderPipeline,
     present: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
     pub(crate) scene_layout: wgpu::BindGroupLayout,
     light_layout: wgpu::BindGroupLayout,
+    /// Group 2 of the transparent surfaces: what lighting needs.
+    forward_layout: wgpu::BindGroupLayout,
     present_layout: wgpu::BindGroupLayout,
     shading: wgpu::Buffer,
     shadow_sampler: wgpu::Sampler,
@@ -202,6 +231,15 @@ fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
             has_dynamic_offset: false,
             min_binding_size: None,
         },
+        count: None,
+    }
+}
+
+fn comparison_sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
         count: None,
     }
 }
@@ -277,7 +315,15 @@ impl Renderer {
         });
         let shading_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shading"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shading.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("lighting.wgsl"), include_str!("shading.wgsl")).into(),
+            ),
+        });
+        let surface_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("surface"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("lighting.wgsl"), include_str!("surface.wgsl")).into(),
+            ),
         });
         let present_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("present"),
@@ -317,12 +363,23 @@ impl Renderer {
                     wgpu::TextureViewDimension::D2Array,
                 ),
                 texture_entry(7, wgpu::TextureSampleType::Depth, D2),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
+                comparison_sampler_entry(8),
+                texture_entry(9, UNFILTERED, D2),
+                texture_entry(10, UNFILTERED, D2),
+            ],
+        });
+        let forward_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("transparent lighting"),
+            entries: &[
+                uniform_entry(0, size_of::<ShadingUniform>() as u64, false),
+                uniform_entry(1, size_of::<SkyUniform>() as u64, false),
+                texture_entry(
+                    6,
+                    wgpu::TextureSampleType::Depth,
+                    wgpu::TextureViewDimension::D2Array,
+                ),
+                texture_entry(7, wgpu::TextureSampleType::Depth, D2),
+                comparison_sampler_entry(8),
             ],
         });
         let present_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -434,7 +491,7 @@ impl Renderer {
                         depth_compare: Some(wgpu::CompareFunction::Greater),
                         stencil: Default::default(),
                         bias: if targets.is_none() {
-                            CARTOON_SHADOW_BIAS
+                            TRIANGLE_SHADOW_BIAS
                         } else {
                             Default::default()
                         },
@@ -450,6 +507,88 @@ impl Renderer {
                     cache: None,
                 })
             };
+
+        // Surfaces: indexed triangles with rasterised depth, no culling (a
+        // pocket's patch is open; the shaders light the side seen).
+        let forward_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("transparent surfaces"),
+                bind_group_layouts: &[
+                    Some(&globals_layout),
+                    Some(&scene_layout),
+                    Some(&forward_layout),
+                ],
+                immediate_size: 0,
+            });
+        let surface_pipeline =
+            |label: &str,
+             layout: &wgpu::PipelineLayout,
+             depth: wgpu::TextureFormat,
+             write_depth: bool,
+             fragment: Option<(&str, &[Option<wgpu::ColorTargetState>])>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module: &surface_module,
+                        entry_point: Some("surface_vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: depth,
+                        depth_write_enabled: Some(write_depth),
+                        depth_compare: Some(wgpu::CompareFunction::Greater),
+                        stencil: Default::default(),
+                        bias: if fragment.is_none() {
+                            TRIANGLE_SHADOW_BIAS
+                        } else {
+                            Default::default()
+                        },
+                    }),
+                    multisample: Default::default(),
+                    fragment: fragment.map(|(entry, targets)| wgpu::FragmentState {
+                        module: &surface_module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let add = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let keep_transmitted = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::OneMinusSrc,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let transparent_targets = [
+            Some(wgpu::ColorTargetState {
+                format: TRANSPARENT_SUM_FORMAT,
+                blend: Some(wgpu::BlendState {
+                    color: add,
+                    alpha: add,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+            Some(wgpu::ColorTargetState {
+                format: TRANSPARENT_REVEAL_FORMAT,
+                blend: Some(wgpu::BlendState {
+                    color: keep_transmitted,
+                    alpha: keep_transmitted,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+        ];
 
         let fullscreen_pipeline = |label: &str,
                                    module: &wgpu::ShaderModule,
@@ -516,6 +655,27 @@ impl Renderer {
             sticks: impostor_pipeline("sticks", "stick_vs", "stick_fs", DEPTH_FORMAT, &gbuffer),
             cartoon: cartoon_pipeline("cartoon", DEPTH_FORMAT, Some(&gbuffer)),
             cartoon_depth: cartoon_pipeline("cartoon shadows", SHADOW_FORMAT, None),
+            surface: surface_pipeline(
+                "surfaces",
+                &impostor_layout,
+                DEPTH_FORMAT,
+                true,
+                Some(("surface_fs", &gbuffer)),
+            ),
+            surface_depth: surface_pipeline(
+                "surface shadows",
+                &impostor_layout,
+                SHADOW_FORMAT,
+                true,
+                None,
+            ),
+            surface_transparent: surface_pipeline(
+                "transparent surfaces",
+                &forward_pipeline_layout,
+                DEPTH_FORMAT,
+                false,
+                Some(("surface_transparent_fs", &transparent_targets)),
+            ),
             sphere_depth: impostor_pipeline(
                 "sphere shadows",
                 "sphere_vs",
@@ -548,6 +708,7 @@ impl Renderer {
             globals_group,
             scene_layout,
             light_layout,
+            forward_layout,
             present_layout,
             shading,
             shadow_sampler,
@@ -588,23 +749,51 @@ impl Renderer {
         );
     }
 
-    /// Draws every layer's runs with one set of pipelines (spheres, sticks,
-    /// cartoon) and the globals of `slot`.
+    /// Draws the runs of every layer that belongs in `kind` of pass with its
+    /// pipelines, through the globals of `slot`. The transparent pass binds
+    /// its group 2 first.
     fn draw_layers(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         layers: &[LayerRuns<'_>],
         slot: u32,
-        (spheres, sticks, cartoon): (
-            &wgpu::RenderPipeline,
-            &wgpu::RenderPipeline,
-            &wgpu::RenderPipeline,
-        ),
+        kind: DrawPass,
     ) {
+        let (spheres, sticks, cartoon, surface) = match kind {
+            DrawPass::Geometry => (&self.spheres, &self.sticks, &self.cartoon, &self.surface),
+            DrawPass::Shadow => (
+                &self.sphere_depth,
+                &self.stick_depth,
+                &self.cartoon_depth,
+                &self.surface_depth,
+            ),
+            DrawPass::Transparent => (
+                &self.spheres,
+                &self.sticks,
+                &self.cartoon,
+                &self.surface_transparent,
+            ),
+        };
         pass.set_bind_group(0, &self.globals_group, &[slot * SLOT as u32]);
         for layer in layers.iter().filter(|l| !l.runs.is_empty()) {
+            if layer.layer.is_transparent() != (kind == DrawPass::Transparent) {
+                continue;
+            }
             pass.set_bind_group(1, &layer.layer.bind_group, &[]);
             let representation = layer.layer.representation();
+            if representation.draws_surface() {
+                let Some(indices) = &layer.layer.index_buffer else {
+                    continue;
+                };
+                pass.set_pipeline(surface);
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                for run in &layer.runs {
+                    if !run.indices.is_empty() {
+                        pass.draw_indexed(run.indices.clone(), 0, 0..1);
+                    }
+                }
+                continue;
+            }
             if representation.draws_cartoon() {
                 pass.set_pipeline(cartoon);
                 for run in &layer.runs {
@@ -654,12 +843,7 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        self.draw_layers(
-            &mut pass,
-            layers,
-            slot,
-            (&self.sphere_depth, &self.stick_depth, &self.cartoon_depth),
-        );
+        self.draw_layers(&mut pass, layers, slot, DrawPass::Shadow);
     }
 
     /// Brings the scene's sky maps up to date, a frame's budget of
@@ -846,11 +1030,14 @@ impl Renderer {
                 &mut pass,
                 &scene.layer_runs(),
                 SLOT_VIEW,
-                (&self.spheres, &self.sticks, &self.cartoon),
+                DrawPass::Geometry,
             );
         }
+        let transparent = scene.layer_runs().iter().any(|l| {
+            l.layer.is_transparent() && l.layer.index_buffer.is_some() && !l.runs.is_empty()
+        });
 
-        // 4: lighting into the accumulation buffer.
+        // The lighting uniform, for passes 4 and 5.
         let (fog_start, fog_end, depth_jump) = match scene.visible_bounds() {
             Some(b) => {
                 let center = -view.transform_point3(b.center).z;
@@ -886,7 +1073,7 @@ impl Renderer {
                 f32::from(u8::from(key.is_some())),
                 key_offset,
                 key_bias,
-                0.0,
+                KEY_PENUMBRA,
             ],
             background: [
                 look.background[0],
@@ -901,19 +1088,86 @@ impl Renderer {
                 weight,
                 f32::from(u8::from(camera.orthographic)),
             ],
-            jitter: [
-                if max_samples > 1 { sample as f32 } else { 0.0 },
-                OCCLUSION_PENUMBRA,
-                0.0,
-                0.0,
-            ],
+            jitter: {
+                let jittered = max_samples > 1 && sample > 0;
+                let [hx, hy] = halton(sample);
+                [
+                    if jittered { sample as f32 } else { 0.0 },
+                    OCCLUSION_PENUMBRA,
+                    hx,
+                    hy,
+                ]
+            },
+            frame: [f32::from(u8::from(transparent)), 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.shading, 0, bytemuck::bytes_of(&shading));
-        let (read, write) = (targets.current, 1 - targets.current);
         let texture = |binding, view| wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
         };
+        let sky_uniform = sky.map_or(&self.no_sky_uniform, |s| &s.uniform);
+        let sky_view = sky.map_or(&self.no_sky_view, |s| &s.array_view);
+
+        // 4: transparent surfaces, lit, against the G-buffer's depth.
+        if transparent {
+            let forward_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("transparent lighting"),
+                layout: &self.forward_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.shading.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: sky_uniform.as_entire_binding(),
+                    },
+                    texture(6, sky_view),
+                    texture(7, &self.key_view),
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                    },
+                ],
+            });
+            let target = |view, clear| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("transparent"),
+                color_attachments: &[
+                    target(&targets.transparent_sum_view, wgpu::Color::TRANSPARENT),
+                    target(&targets.transparent_reveal_view, wgpu::Color::WHITE),
+                ],
+                // Read-only: tested against, not written.
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth_view,
+                    depth_ops: None,
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(2, &forward_group, &[]);
+            self.draw_layers(
+                &mut pass,
+                &scene.layer_runs(),
+                SLOT_VIEW,
+                DrawPass::Transparent,
+            );
+        }
+
+        // 5: lighting into the accumulation buffer.
+        let (read, write) = (targets.current, 1 - targets.current);
         let light_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lighting"),
             layout: &self.light_layout,
@@ -924,20 +1178,20 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: sky
-                        .map_or(&self.no_sky_uniform, |s| &s.uniform)
-                        .as_entire_binding(),
+                    resource: sky_uniform.as_entire_binding(),
                 },
                 texture(2, &targets.depth_view),
                 texture(3, &targets.normal_view),
                 texture(4, &targets.albedo_view),
                 texture(5, &targets.accum_views[read]),
-                texture(6, sky.map_or(&self.no_sky_view, |s| &s.array_view)),
+                texture(6, sky_view),
                 texture(7, &self.key_view),
                 wgpu::BindGroupEntry {
                     binding: 8,
                     resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
                 },
+                texture(9, &targets.transparent_sum_view),
+                texture(10, &targets.transparent_reveal_view),
             ],
         });
         fullscreen_pass(
@@ -948,7 +1202,7 @@ impl Renderer {
             &light_group,
         );
 
-        // 5: present.
+        // 6: present.
         let present_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("present"),
             layout: &self.present_layout,
@@ -990,7 +1244,8 @@ fn fullscreen_pass(
 }
 
 /// The per-size targets of a viewport: the G-buffer (normal, albedo, atom
-/// ids, depth) and the accumulation buffers. The id target keeps the last
+/// ids, depth), the transparent surfaces' two targets and the accumulation
+/// buffers. The id target keeps the last
 /// frame's atom ids for [`FrameTargets::read_id`].
 #[derive(Debug)]
 pub struct FrameTargets {
@@ -1001,6 +1256,8 @@ pub struct FrameTargets {
     depth_view: wgpu::TextureView,
     normal_view: wgpu::TextureView,
     albedo_view: wgpu::TextureView,
+    transparent_sum_view: wgpu::TextureView,
+    transparent_reveal_view: wgpu::TextureView,
     accum_views: [wgpu::TextureView; 2],
     /// Which accumulation buffer holds the latest frame.
     current: usize,
@@ -1064,6 +1321,8 @@ impl FrameTargets {
             depth_view: view("depth", DEPTH_FORMAT),
             normal_view: view("normals", NORMAL_FORMAT),
             albedo_view: view("albedo", ALBEDO_FORMAT),
+            transparent_sum_view: view("transparent colour", TRANSPARENT_SUM_FORMAT),
+            transparent_reveal_view: view("transparent reveal", TRANSPARENT_REVEAL_FORMAT),
             accum_views: [
                 view("accumulation", ACCUM_FORMAT),
                 view("accumulation", ACCUM_FORMAT),
