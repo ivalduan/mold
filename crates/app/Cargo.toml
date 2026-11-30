@@ -16,15 +16,24 @@ path = "src/main.rs"
 rdkit = ["mold-nodes/rdkit"]
 
 [dependencies]
+# The headless core (`document`) uses these alone and builds and tests everywhere.
 mold-mol.workspace = true
 mold-graph.workspace = true
 mold-nodes.workspace = true
 mold-jobs.workspace = true
 mold-recipe.workspace = true
+mold-session.workspace = true
+# `canvas` (positions, `Vec2`) is GPUI-free; the view is Windows-only inside the crate.
 mold-ui-graph.workspace = true
 mold-ui-viewport.workspace = true
 mold-ui-panels.workspace = true
-# gpui-kit added once ADR-0002 pins the lineage.
+mold-render.workspace = true
+
+# The window, like every UI crate's view, is built on Windows only for now
+# (ADR-0002/0003): Linux CI builds and tests the headless core with no system
+# packages. "component" = GPUI Kit's component layer (menus, resizable splits).
+[target.'cfg(windows)'.dependencies]
+gpui-kit = { workspace = true, features = ["component"] }
 
 [lints]
 workspace = true
