@@ -1,0 +1,19 @@
+[package]
+name = "mold-session"
+description = "Run wiring shared by the `mold` CLI and the app: recipe, workers, executors, consent, run directory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Orchestration band: no GPUI, no async runtime (scripts/check-layering.sh).
+[dependencies]
+mold-graph.workspace = true
+mold-recipe.workspace = true
+mold-nodes.workspace = true
+mold-jobs.workspace = true
+
+[lints]
+workspace = true

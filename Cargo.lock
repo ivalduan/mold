@@ -4399,6 +4399,7 @@ dependencies = [
  "mold-mol",
  "mold-nodes",
  "mold-recipe",
+ "mold-session",
  "polars",
 ]
 
@@ -4491,6 +4492,16 @@ dependencies = [
  "glam",
  "mold-mol",
  "wgpu",
+]
+
+[[package]]
+name = "mold-session"
+version = "0.0.0"
+dependencies = [
+ "mold-graph",
+ "mold-jobs",
+ "mold-nodes",
+ "mold-recipe",
 ]
 
 [[package]]

@@ -11,6 +11,7 @@ members = [
     "crates/nodes",
     "crates/jobs",
     "crates/recipe",
+    "crates/session",
     "crates/cli",
     # UI: the only crates allowed to depend on GPUI / GPUI Kit
     "crates/app",
@@ -116,6 +117,7 @@ mold-graph = { path = "crates/graph" }
 mold-nodes = { path = "crates/nodes" }
 mold-jobs = { path = "crates/jobs" }
 mold-recipe = { path = "crates/recipe" }
+mold-session = { path = "crates/session" }
 mold-ui-graph = { path = "crates/ui-graph" }
 mold-ui-viewport = { path = "crates/ui-viewport" }
 mold-ui-panels = { path = "crates/ui-panels" }
