@@ -404,14 +404,18 @@ impl Graph {
         Ok(order)
     }
 
-    /// Inputs that are declared but not bound, per node. Allowed while editing; such a
-    /// node (and everything downstream) cannot be evaluated.
+    /// **Required** inputs that are declared but not bound, per node. Allowed while
+    /// editing; such a node (and everything downstream) cannot be evaluated.
+    ///
+    /// An [`optional`](crate::PortSpec::optional) input left unconnected is not
+    /// reported: it is a legal, evaluable graph, and the node cooks with that input
+    /// absent.
     pub fn unbound_inputs(&self, reg: &Registry) -> Vec<(NodeId, String)> {
         let mut out = Vec::new();
         for (id, data) in &self.nodes {
             if let Some(spec) = reg.spec(&data.kind) {
                 for p in &spec.inputs {
-                    if !data.inputs.contains_key(&p.name) {
+                    if !p.optional && !data.inputs.contains_key(&p.name) {
                         out.push((id.clone(), p.name.clone()));
                     }
                 }
@@ -421,7 +425,8 @@ impl Graph {
     }
 
     /// Check a whole graph (e.g. one just deserialized): kinds known, params and
-    /// bindings well typed, no cycles. Unbound inputs are allowed.
+    /// bindings well typed, no cycles. Unbound inputs are allowed (an unconnected
+    /// *optional* input is allowed at cook time too).
     pub fn validate(&self, reg: &Registry) -> Result<(), GraphError> {
         for (id, data) in &self.nodes {
             let spec = spec_of(reg, &data.kind)?;

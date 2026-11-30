@@ -28,7 +28,9 @@ use crate::policy::FailurePolicy;
 pub enum EngineError {
     /// The graph is invalid (unknown kind, bad edge, cycle).
     Graph(GraphError),
-    /// A node needed for the requested targets has an unconnected input.
+    /// A node needed for the requested targets has a **required** input that is not
+    /// connected. An [`optional`](crate::PortSpec::optional) one may be left
+    /// unconnected: the node cooks with that input absent.
     UnboundInput { node: NodeId, input: String },
     /// A node names an executor the engine doesn't have.
     UnknownExecutor { node: NodeId, executor: String },
@@ -55,6 +57,12 @@ impl From<GraphError> for EngineError {
         Self::Graph(e)
     }
 }
+
+/// Key tag for a declared optional input left unconnected: the port's name follows it,
+/// so the absence is in the key *by name*, not merely as a dependency that contributed
+/// nothing. A node with no such port hashes nothing extra, so keys from before optional
+/// inputs existed are unchanged.
+const TAG_UNCONNECTED: u8 = 0xff;
 
 /// Called on the scheduler thread whenever an item is created or changes state.
 pub type Observer<'a> = Box<dyn FnMut(&WorkItem) + 'a>;
@@ -160,6 +168,9 @@ struct NodeRun {
     fingerprint: Vec<u8>,
     per_item: Option<Bound>,
     broadcast: Vec<Bound>,
+    /// Declared optional inputs left unconnected, in declaration order. They are
+    /// dependencies of nothing, but they are part of every item key of this node.
+    unconnected: Vec<String>,
     executor: Arc<dyn Executor>,
     policy: FailurePolicy,
     /// Generation finished: no more items will appear.
@@ -229,14 +240,23 @@ impl<'e, 'o> Run<'e, 'o> {
             let spec = kind.spec.clone();
             let mut per_item = None;
             let mut broadcast = Vec::new();
+            let mut unconnected = Vec::new();
             for p in &spec.inputs {
-                let src = data
-                    .inputs
-                    .get(&p.name)
-                    .ok_or_else(|| EngineError::UnboundInput {
-                        node: id.clone(),
-                        input: p.name.clone(),
-                    })?;
+                let src = match data.inputs.get(&p.name) {
+                    Some(src) => src,
+                    // An optional input left unconnected: no dependency, no value, and
+                    // its absence goes into the key (see `add_item`).
+                    None if p.optional => {
+                        unconnected.push(p.name.clone());
+                        continue;
+                    }
+                    None => {
+                        return Err(EngineError::UnboundInput {
+                            node: id.clone(),
+                            input: p.name.clone(),
+                        });
+                    }
+                };
                 let b = Bound {
                     port: p.name.clone(),
                     up: pos[&src.node],
@@ -273,6 +293,7 @@ impl<'e, 'o> Run<'e, 'o> {
                 fingerprint,
                 per_item,
                 broadcast,
+                unconnected,
                 executor,
                 policy: data.failure_policy(),
                 done: false,
@@ -539,6 +560,12 @@ impl<'e, 'o> Run<'e, 'o> {
         hash_attrs(&ni.attrs, &mut h);
         for (port, d) in &deps {
             h.str(port).bytes(&self.items.items[*d].key.0);
+        }
+        // A declared optional input left unconnected is hashed by name, so "no MSA"
+        // keys differently from any MSA and identically on every run. Nothing is
+        // hashed when there is none, so every existing node's keys are unchanged.
+        for port in &node.unconnected {
+            h.tag(TAG_UNCONNECTED).str(port);
         }
         let key = h.finish();
 

@@ -33,6 +33,16 @@ Inputs have a mode:
 
 A `NewItem` either does work (`NewItem::work()`, cooked later) or carries its outputs already (`NewItem::done(outputs)`: an attribute/no-work item, cooked at generation).
 
+### Optional inputs
+
+An input may be declared **optional** (`PortSpec::optional`, built with `NodeSpec::optional_broadcast_input`): it need not be connected, and the node cooks with that input simply absent. Co-fold's `Msa` is the case that forced it — a graph with no MSA node must still evaluate — and the reason it landed before more nodes were written: adding a *required* port later breaks every existing recipe.
+
+- **Only a broadcast input may be optional.** The per-item input is what the node fans out over, so an optional one would mean "generate no items at all", which is a node with no input, not a node with an unconnected one. `Registry::{processor, partitioner}` refuse an optional per-item input (and an optional output) with a `SpecError`; that is the single gate, because `Graph::validate` only ever sees specs that are already registered. A partitioner's one input is per-item, so a partitioner can have no optional input either.
+- **Unconnected is legal, not an error.** `Graph::unbound_inputs` reports only *required* unbound inputs, `Graph::validate` accepts the graph (it never checked boundness), and the engine does not raise `EngineError::UnboundInput` for it. A required input left unconnected still fails exactly as before.
+- **Connected, it is an ordinary broadcast input**: one upstream item, feeding every item of this node, with the `PortType::accepts` check at connect time.
+- **What the node sees.** An unconnected optional input has **no entry** in `Inputs`, which is how a cook tells it from one that is connected and carries no value (an empty partition: an entry with an empty slice). `Inputs::{is_connected, opt_all, opt_one, opt_one_as}` and `CookContext::opt_input` make the distinction explicit at the call site; `Ok(None)` is "not connected", `Err` is "connected, but not one value". The required accessors (`one`, `all`, …) still error on a missing port, so a node that forgets the port is optional fails loudly instead of cooking with nothing.
+- **Nothing in `recipe` changed.** An unconnected input is simply absent from `inputs` (FORMAT.md), optional or not, so an optional port writes nothing and round-trips (`crates/recipe/tests/optional_input.rs`).
+
 ## Generation timing (`GenerateWhen`)
 
 | Mode | Runs `generate` for a parent... | Sees parent outputs |
@@ -62,12 +72,15 @@ An item is submitted as soon as **its own** dependencies (parent + broadcast ite
 
 ```
 item key      = BLAKE3("mold-graph/item/v1", kind, resolved params, fingerprint,
-                       child index, generated attributes, (input port, dependency key)*)
+                       child index, generated attributes, (input port, dependency key)*,
+                       (0xff, unconnected optional input port)*)
 partition key = BLAKE3("mold-graph/partition/v1", kind, resolved params, partition index,
                        partition attributes, member keys*)
 ```
 
 Keys are Merkle-style: a dependency contributes its key, not a hash of its payload, because its result is a pure function of its key. So the whole static item graph is keyed without cooking. Resolved params = declared defaults overlaid by explicit values (unknown names dropped). The node id is not in the key: renaming a node keeps its cache.
+
+An **unconnected optional input is named in the key**, tagged `0xff`, so "no MSA" keys differently from any MSA and identically on every run; a node with no such port hashes nothing extra, so existing keys (and caches) are unchanged by the feature. Connecting the port therefore re-cooks that node's items and, through the Merkle chain, its dependants' — and nothing else; disconnecting it returns to the earlier keys, which are still cache hits.
 
 Dirtying is implicit: a param change changes the key of every item of that node and, through the Merkle chain, of every descendant item; nothing upstream changes. Each cook regenerates the item graph (cheap) and looks every work item up in the cache at generation. `Engine::generate` therefore reports exactly which items are dirty (`Uncooked`) versus `Cached`, without cooking. Generation that depends on a param re-runs because generation always re-runs.
 

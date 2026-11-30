@@ -36,6 +36,15 @@ pub struct PortSpec {
     pub ty: PortType,
     /// Meaningful on inputs only; outputs are always `PerItem`.
     pub mode: InputMode,
+    /// An input that need not be connected. The node still cooks, with that input
+    /// simply absent ([`Inputs::opt_one`] gives `None`), and the absence is part of
+    /// the item's cache key, so connecting it later re-cooks.
+    ///
+    /// Only a [`Broadcast`](InputMode::Broadcast) input may be optional: a per-item
+    /// input is what the node fans out over, so an absent one would mean "no items".
+    /// [`Registry`] refuses an optional per-item input, and an optional output.
+    /// Always `false` on outputs.
+    pub optional: bool,
 }
 
 /// Ports and parameters of a node kind.
@@ -45,6 +54,7 @@ pub struct PortSpec {
 /// let spec = NodeSpec::new("cofold")
 ///     .input("ligands", PortType::LigandSet)
 ///     .broadcast_input("receptor", PortType::Structure)
+///     .optional_broadcast_input("msa", PortType::Msa)
 ///     .output("poses", PortType::PoseSet)
 ///     .param(ParamSpec::new("samples", 5i64).doc("poses per ligand"));
 /// ```
@@ -66,22 +76,39 @@ impl NodeSpec {
         }
     }
 
-    /// A [`PerItem`](InputMode::PerItem) input.
+    /// A [`PerItem`](InputMode::PerItem) input. Required: the graph cannot be
+    /// evaluated until it is connected.
     pub fn input(mut self, name: impl Into<String>, ty: PortType) -> Self {
         self.inputs.push(PortSpec {
             name: name.into(),
             ty,
             mode: InputMode::PerItem,
+            optional: false,
         });
         self
     }
 
-    /// A [`Broadcast`](InputMode::Broadcast) input.
+    /// A [`Broadcast`](InputMode::Broadcast) input. Required.
     pub fn broadcast_input(mut self, name: impl Into<String>, ty: PortType) -> Self {
         self.inputs.push(PortSpec {
             name: name.into(),
             ty,
             mode: InputMode::Broadcast,
+            optional: false,
+        });
+        self
+    }
+
+    /// A [`Broadcast`](InputMode::Broadcast) input that need not be connected
+    /// ([`PortSpec::optional`]): co-fold's MSA. Connected, it behaves exactly like
+    /// [`broadcast_input`](Self::broadcast_input); unconnected, the node still cooks
+    /// and reads `None` from [`Inputs::opt_one`].
+    pub fn optional_broadcast_input(mut self, name: impl Into<String>, ty: PortType) -> Self {
+        self.inputs.push(PortSpec {
+            name: name.into(),
+            ty,
+            mode: InputMode::Broadcast,
+            optional: true,
         });
         self
     }
@@ -91,6 +118,7 @@ impl NodeSpec {
             name: name.into(),
             ty,
             mode: InputMode::PerItem,
+            optional: false,
         });
         self
     }
@@ -115,6 +143,11 @@ impl NodeSpec {
     /// The `PerItem` input, if any.
     pub fn per_item_input(&self) -> Option<&PortSpec> {
         self.inputs.iter().find(|p| p.mode == InputMode::PerItem)
+    }
+
+    /// The inputs that need not be connected, in declaration order.
+    pub fn optional_inputs(&self) -> impl Iterator<Item = &PortSpec> {
+        self.inputs.iter().filter(|p| p.optional)
     }
 }
 
@@ -389,6 +422,12 @@ impl CookContext<'_> {
         self.inputs.one_as(name)
     }
 
+    /// The single payload on an **optional** input `name`, downcast to `T`:
+    /// `Ok(None)` means the port is not connected. See [`Inputs::opt_one`].
+    pub fn opt_input<T: Any>(&self, name: &str) -> Result<Option<&T>, NodeError> {
+        self.inputs.opt_one_as(name)
+    }
+
     /// Report outputs so far (e.g. the first poses of a co-fold). Shown to observers;
     /// downstream items still wait for the final result.
     pub fn partial(&self, outputs: Outputs) {
@@ -400,6 +439,12 @@ impl CookContext<'_> {
 
 /// Input values by port name. One value per port, except where the port is fed by a
 /// partition item: then one per member.
+///
+/// A declared [`optional`](PortSpec::optional) input that is **not connected** has no
+/// entry at all, which is how a node tells it from one that is connected but carries
+/// no value (a partition with no members: an entry with an empty slice). The required
+/// accessors ([`all`](Self::all), [`one`](Self::one), …) treat a missing port as an
+/// error, as they always have; the `opt_` ones return `None` for it.
 #[derive(Debug, Clone, Default)]
 pub struct Inputs(pub BTreeMap<String, Vec<Value>>);
 
@@ -409,6 +454,36 @@ impl Inputs {
             .get(name)
             .map(Vec::as_slice)
             .ok_or_else(|| NodeError::msg(format!("no input `{name}`")))
+    }
+
+    /// Whether the port is connected. `false` only for an optional input left
+    /// unconnected (every required input is connected before anything cooks).
+    pub fn is_connected(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// Every value on `name`, or `None` if the port is not connected.
+    /// `Some(&[])` = connected, but its upstream partition had no members.
+    pub fn opt_all(&self, name: &str) -> Option<&[Value]> {
+        self.0.get(name).map(Vec::as_slice)
+    }
+
+    /// The single value on an optional input: `Ok(None)` if it is not connected,
+    /// `Err` if it is connected and does not carry exactly one value.
+    pub fn opt_one(&self, name: &str) -> Result<Option<&Value>, NodeError> {
+        match self.opt_all(name) {
+            None => Ok(None),
+            Some([v]) => Ok(Some(v)),
+            Some(vs) => Err(NodeError::msg(format!(
+                "input `{name}` has {} values, expected 1",
+                vs.len()
+            ))),
+        }
+    }
+
+    /// [`opt_one`](Self::opt_one), downcast to `T`.
+    pub fn opt_one_as<T: Any>(&self, name: &str) -> Result<Option<&T>, NodeError> {
+        self.opt_one(name)?.map(|v| downcast(v, name)).transpose()
     }
 
     pub fn one(&self, name: &str) -> Result<&Value, NodeError> {
@@ -716,6 +791,25 @@ fn check_common(spec: &NodeSpec) -> Result<(), SpecError> {
     };
     if dup(&spec.inputs) || dup(&spec.outputs) {
         return Err(SpecError(format!("`{}`: duplicate port name", spec.kind)));
+    }
+    // Only a broadcast input may be optional: the per-item input is what the node fans
+    // out over, so "optional" there would mean "generate no items at all".
+    if let Some(p) = spec
+        .inputs
+        .iter()
+        .find(|p| p.optional && p.mode == InputMode::PerItem)
+    {
+        return Err(SpecError(format!(
+            "`{}`: per-item input `{}` cannot be optional; only a broadcast input may be \
+             (the per-item input is what the node fans out over)",
+            spec.kind, p.name
+        )));
+    }
+    if let Some(p) = spec.outputs.iter().find(|p| p.optional) {
+        return Err(SpecError(format!(
+            "`{}`: output `{}` cannot be optional; a cook must set every declared output",
+            spec.kind, p.name
+        )));
     }
     if spec
         .params
