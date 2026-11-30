@@ -20,7 +20,10 @@ run, through `mold-session`).
 
 ## Acceptance tests (the v0.1 definition of done, end to end)
 - [ ] Fresh clone to running demo in under 10 minutes (one command).
-- [ ] The 11-node graph runs on the fixture; 300 co-folded poses scrub at 60 FPS.
+- [ ] The 11-node graph runs on the fixture; 300 co-folded poses scrub at 60 FPS. *(Until
+  the `chem` nodes exist, the demo recipe co-folds the reference ligand 300 times with
+  the mock worker: 300 poses reach the 3D view and the table; product owner,
+  2026-11-30. The frame rate is render's budget test, not re-measured here.)*
 - [ ] Graph saves to TOML and `mold run` replays it with identical outputs. *(Runtime
   half done: `runtime/tests.rs` cooks the fixture through the app's runtime and
   through `mold run` and compares every artefact byte for byte. Still to do: the same
@@ -28,6 +31,7 @@ run, through `mold-session`).
 
 ## Run it
 ```sh
+scripts/demo.ps1 [-SelfTest] [-NoDxc] [-NoLaunch]   # PowerShell: the demo from a fresh clone (CONTRIBUTING.md)
 cargo run -p mold-app --release -- crates/cli/tests/fixtures/egfr_mock_cofold.toml
 cargo run -p mold-app --release -- --self-test [recipe.toml]   # exits 0 on success; runs the graph too
 ```
@@ -105,6 +109,11 @@ nearest `workers/` above the executable).
   picking the receptor selects nothing.
 - **Running does not modify the document.** Provenance from a run is not written back
   yet (`mold run --save-provenance` does it headless).
+- **The demo fetches DXC, it does not ship it.** `scripts/demo.ps1` downloads the pinned
+  official release (SHA-256 checked) onto the user's machine and copies `dxcompiler.dll`
+  + `dxil.dll` beside `mold-app.exe`, where render looks first. The binaries are under
+  the Microsoft Software License Terms, whose redistribution conditions (pass-through
+  terms, an indemnity) are why Mold does not bundle them; see THIRD_PARTY.md.
 - **The self-test needs no screen capture**: on a locked workstation every capture is
   black, but DirectComposition still presents, so `--self-test` checks the first frame
   through the render thread's `Ready` event.
@@ -115,7 +124,5 @@ nearest `workers/` above the executable).
 - A 3D pick → row selection is checked by hand (it works), not in the self-test: a
   synthetic click on a ligand atom can hit the pocket side chains in front of it.
 - Provenance from an in-app run into the saved recipe.
-- One-command demo from a fresh clone, `dxcompiler.dll` beside the executable
-  (render looks there first; dev machines use the Windows SDK's), CONTRIBUTING section.
 - Viewport context menu; a viewport click does not dismiss an open GPUI Kit dropdown
   (ADR-0003); device-lost recovery.
