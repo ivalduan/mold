@@ -25,7 +25,7 @@ use crate::canvas::{
     Outcome, PortDir, PortView, Refusal, Renderers, Vec2, layout, metrics,
 };
 
-pub use style::{eval_color, port_color};
+pub use style::Palette;
 
 /// Renders the body of a node (the area below its port rows). The canvas draws the
 /// frame, header, evaluation badge, inspect button and ports itself.
@@ -58,9 +58,10 @@ impl NodeRenderer for DefaultNodeRenderer {
         node: &NodeView,
         _: &EditSink,
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> AnyElement {
         let z = node.zoom;
+        let pal = Palette::current(cx);
         div()
             .flex()
             .flex_col()
@@ -72,8 +73,8 @@ impl NodeRenderer for DefaultNodeRenderer {
                     .items_center()
                     .gap(px(4.0 * z))
                     .text_size(px(11.0 * z))
-                    .child(div().text_color(rgb(style::MUTED)).child(name.clone()))
-                    .child(div().text_color(rgb(style::TEXT)).child(param_text(value)))
+                    .child(div().text_color(rgb(pal.muted)).child(name.clone()))
+                    .child(div().text_color(rgb(pal.text)).child(param_text(value)))
             }))
             .into_any_element()
     }
@@ -346,6 +347,7 @@ impl GraphCanvas {
         let rel = |p: Vec2| (p.x - o.x, p.y - o.y);
         let (renderer, _) = self.renderers.resolve(&n.kind);
         let body = renderer.render_body(n, sink, window, cx);
+        let pal = Palette::current(cx);
 
         let mut header = div()
             .absolute()
@@ -358,28 +360,28 @@ impl GraphCanvas {
             .items_center()
             .gap(px(5.0 * z))
             .rounded_t(px(6.0 * z))
-            .bg(rgb(style::HEADER))
+            .bg(rgb(pal.header))
             .text_size(px(12.0 * z))
             .child(
                 div()
-                    .text_color(rgb(style::TEXT))
+                    .text_color(rgb(pal.text))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(n.id.to_string()),
             );
         if n.id.as_str() != n.kind && !n.id.as_str().starts_with(&n.kind) {
-            header = header.child(div().text_color(rgb(style::MUTED)).child(n.kind.clone()));
+            header = header.child(div().text_color(rgb(pal.muted)).child(n.kind.clone()));
         }
         if !n.known_kind {
-            header = header.child(div().text_color(rgb(style::REFUSED)).child("unknown kind"));
+            header = header.child(div().text_color(rgb(pal.refused)).child("unknown kind"));
         }
         if let Some(e) = n.eval {
             header = header.child(
                 div()
                     .px(px(5.0 * z))
                     .rounded(px(4.0 * z))
-                    .bg(rgb(eval_color(e)))
+                    .bg(rgb(pal.eval(e)))
                     .text_size(px(10.0 * z))
-                    .text_color(rgb(style::BADGE_TEXT))
+                    .text_color(rgb(pal.badge_text))
                     .child(e.label()),
             );
         }
@@ -391,19 +393,19 @@ impl GraphCanvas {
             .size(px(n.inspect.size.x))
             .rounded(px(4.0 * z))
             .border_1()
-            .border_color(rgb(style::MUTED))
+            .border_color(rgb(pal.muted))
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(11.0 * z))
-            .text_color(rgb(style::TEXT))
+            .text_color(rgb(pal.text))
             .child("\u{2192}"); // →, "inspect output"
 
         let ports = n
             .inputs
             .iter()
             .chain(n.outputs.iter())
-            .map(|p| port(p, o, z));
+            .map(|p| port(p, o, z, pal));
 
         let (bx, by) = rel(n.body.origin);
         div()
@@ -413,13 +415,9 @@ impl GraphCanvas {
             .w(px(n.rect.size.x))
             .h(px(n.rect.size.y))
             .rounded(px(6.0 * z))
-            .bg(rgb(style::NODE))
+            .bg(rgb(pal.node))
             .border_1()
-            .border_color(rgb(if n.selected {
-                style::SELECTED
-            } else {
-                style::BORDER
-            }))
+            .border_color(rgb(if n.selected { pal.selected } else { pal.border }))
             .child(header)
             .child(inspect)
             .children(ports)
@@ -438,13 +436,13 @@ impl GraphCanvas {
 }
 
 /// A port: its label row and its dot (round = per-item, square = broadcast).
-fn port(p: &PortView, node_origin: Vec2, z: f32) -> AnyElement {
+fn port(p: &PortView, node_origin: Vec2, z: f32, pal: &Palette) -> AnyElement {
     let r = metrics::PORT_RADIUS * z;
     let (cx, cy) = (p.center.x - node_origin.x, p.center.y - node_origin.y);
     let (ring, label_color) = match p.drop {
-        Some(DropVerdict::Accept) => (Some(style::ACCEPTED), style::TEXT),
-        Some(DropVerdict::Refuse(_)) => (Some(style::REFUSED), style::DIMMED),
-        None => (None, style::TEXT),
+        Some(DropVerdict::Accept) => (Some(pal.accepted), pal.text),
+        Some(DropVerdict::Refuse(_)) => (Some(pal.refused), pal.dimmed),
+        None => (None, pal.text),
     };
     let grow = if ring.is_some() { 1.6 } else { 1.0 };
     let r = r * grow;
@@ -453,7 +451,7 @@ fn port(p: &PortView, node_origin: Vec2, z: f32) -> AnyElement {
         .left(px(cx - r))
         .top(px(cy - r))
         .size(px(2.0 * r))
-        .bg(rgb(port_color(p.ty)));
+        .bg(rgb(pal.port(p.ty)));
     dot = if p.mode == mold_graph::InputMode::Broadcast && p.dir == PortDir::Input {
         dot.rounded(px(1.5 * z))
     } else {
@@ -461,8 +459,8 @@ fn port(p: &PortView, node_origin: Vec2, z: f32) -> AnyElement {
     };
     dot = match ring {
         Some(c) => dot.border_2().border_color(rgb(c)),
-        None if p.connected => dot.border_1().border_color(rgb(style::TEXT)),
-        None => dot.border_1().border_color(rgb(style::NODE)),
+        None if p.connected => dot.border_1().border_color(rgb(pal.text)),
+        None => dot.border_1().border_color(rgb(pal.node)),
     };
     let row_top = p.row.origin.y - node_origin.y;
     let mut label = div()
@@ -504,6 +502,7 @@ fn refusal_text(r: &Refusal) -> String {
 
 impl Render for GraphCanvas {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = Palette::current(cx);
         let doc = self.doc.read(cx);
         let model = layout(
             &mut self.state,
@@ -525,13 +524,13 @@ impl Render for GraphCanvas {
             .edges
             .iter()
             .filter(|e| !e.lifted)
-            .map(|e| (e.curve, port_color(e.ty), false))
+            .map(|e| (e.curve, pal.port(e.ty), false))
             .collect();
         let wire = model.wire.as_ref().map(|w| {
             let color = match w.verdict {
-                Some(DropVerdict::Refuse(_)) => style::REFUSED,
-                Some(DropVerdict::Accept) => style::ACCEPTED,
-                None => port_color(w.ty),
+                Some(DropVerdict::Refuse(_)) => pal.refused,
+                Some(DropVerdict::Accept) => pal.accepted,
+                None => pal.port(w.ty),
             };
             (w.curve, color)
         });
@@ -576,7 +575,7 @@ impl Render for GraphCanvas {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(style::BACKGROUND))
+            .bg(rgb(pal.background))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev, w, cx| this.mouse_down(ev, core::Button::Primary, w, cx)),
@@ -625,9 +624,9 @@ impl Render for GraphCanvas {
                         .px(px(8.0))
                         .py(px(3.0))
                         .rounded(px(4.0))
-                        .bg(rgb(style::HEADER))
+                        .bg(rgb(pal.header))
                         .text_size(px(12.0))
-                        .text_color(rgb(style::TEXT))
+                        .text_color(rgb(pal.text))
                         .child(s),
                 )
             })
