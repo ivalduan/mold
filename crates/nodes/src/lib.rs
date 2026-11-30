@@ -27,12 +27,14 @@ mod cofold;
 mod data;
 mod load_ligands;
 mod load_structure;
+mod msa;
 mod pose_gate;
 mod profiler;
 mod protein;
 mod seq;
 pub mod table;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use mold_graph::{ArenaCodec, CodecRegistry, F64Codec, I64Codec, PortType, Registry, StringCodec};
@@ -43,6 +45,11 @@ pub use cofold::CoFold;
 pub use data::{Ligand, LigandSet, PoseSet, append_pose, single_pose_arena};
 pub use load_ligands::LoadLigands;
 pub use load_structure::LoadStructure;
+pub use msa::{
+    A3mImport, A3mRecord, COLABFOLD_ENDPOINT, ColabFoldServer, Msa, MsaCodec, MsaDestination,
+    MsaError, MsaProvider, MsaProviders, MsaQuery, MsaRequest, NetworkAccess, Poll,
+    canonical_sequence, format_a3m, msa_destinations, parse_a3m, sequence_hash, ungapped,
+};
 pub use pose_gate::PoseGate;
 pub use profiler::InteractionProfiler;
 pub use protein::ProteinRule;
@@ -53,53 +60,138 @@ pub mod kinds {
     pub use crate::cofold::KIND as COFOLD;
     pub use crate::load_ligands::KIND as LOAD_LIGANDS;
     pub use crate::load_structure::KIND as LOAD_STRUCTURE;
+    pub use crate::msa::KIND as MSA_QUERY;
     pub use crate::pose_gate::KIND as POSE_GATE;
     pub use crate::profiler::KIND as INTERACTION_PROFILER;
 
     /// Every kind, for a palette or a test.
-    pub const ALL: [&str; 5] = [
+    pub const ALL: [&str; 6] = [
         LOAD_STRUCTURE,
         LOAD_LIGANDS,
+        MSA_QUERY,
         COFOLD,
         POSE_GATE,
         INTERACTION_PROFILER,
     ];
 }
 
-/// Every node kind of this build. The co-fold node reports default [`Needs`] because
-/// it has no manifests; use [`registry_with_workers`] to run it.
+/// What a host supplies to the two nodes that reach outside this process.
+///
+/// Both defaults are the cautious ones: no worker manifests (so co-fold reports
+/// default [`Needs`]) and **no network access** (so the MSA node refuses a provider
+/// that would send a sequence off this machine). A host opts in, in the open.
+///
+/// ```
+/// # use std::sync::Arc;
+/// let registry = mold_nodes::NodeEnv::new()
+///     .with_workers(Arc::new(mold_jobs::Workers::new()))
+///     .allow_network(true)            // `mold run --allow-network`, nothing less
+///     .with_msa_cache("recipes/.mold-msa")
+///     .registry();
+/// assert!(registry.spec(mold_nodes::kinds::MSA_QUERY).is_some());
+/// ```
 ///
 /// [`Needs`]: mold_graph::Needs
+#[derive(Debug, Clone, Default)]
+pub struct NodeEnv {
+    workers: Option<Arc<Workers>>,
+    providers: Option<Arc<MsaProviders>>,
+    network: NetworkAccess,
+    msa_cache: Option<PathBuf>,
+}
+
+impl NodeEnv {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// This machine's worker manifests, so co-fold items declare what the worker
+    /// needs (`needs_gpu`).
+    pub fn with_workers(mut self, workers: Arc<Workers>) -> Self {
+        self.workers = Some(workers);
+        self
+    }
+
+    /// Replace this build's MSA providers (`a3m`, `colabfold`) with another set: a
+    /// private endpoint, a self-hosted MMseqs2, a test double.
+    pub fn with_msa_providers(mut self, providers: Arc<MsaProviders>) -> Self {
+        self.providers = Some(providers);
+        self
+    }
+
+    /// Whether an MSA provider may send the sequence off this machine. `false` is the
+    /// default and the only safe one for a headless run (ADR-0014).
+    pub fn allow_network(mut self, yes: bool) -> Self {
+        self.network = NetworkAccess::from_flag(yes);
+        self
+    }
+
+    /// Where a fetched `.a3m` is cached, keyed by the sequence hash. Beside the
+    /// recipe; without one, nothing is written and every cold item re-queries.
+    pub fn with_msa_cache(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.msa_cache = Some(dir.into());
+        self
+    }
+
+    pub fn network(&self) -> NetworkAccess {
+        self.network
+    }
+
+    /// The MSA providers this environment offers, for a host that must report what a
+    /// recipe would reach before cooking anything (`mold check`).
+    pub fn msa_providers(&self) -> Arc<MsaProviders> {
+        self.providers
+            .clone()
+            .unwrap_or_else(|| Arc::new(MsaProviders::default()))
+    }
+
+    /// Every node kind of this build, configured by this environment.
+    pub fn registry(&self) -> Registry {
+        let cofold = match &self.workers {
+            Some(w) => CoFold::with_workers(w.clone()),
+            None => CoFold::new(),
+        };
+        let mut msa = MsaQuery::new(self.msa_providers()).with_network(self.network);
+        if let Some(dir) = &self.msa_cache {
+            msa = msa.with_cache_dir(dir);
+        }
+        let mut r = Registry::new();
+        // A spec that breaks the rules of its role is a bug in this crate, not a
+        // condition a host can handle;
+        // `every_kind_is_registered_with_its_ports_and_params` covers it.
+        r.processor(LoadStructure)
+            .and_then(|r| r.processor(LoadLigands))
+            .and_then(|r| r.processor(msa))
+            .and_then(|r| r.processor(cofold))
+            .and_then(|r| r.processor(PoseGate))
+            .and_then(|r| r.processor(InteractionProfiler))
+            .expect("the node specs of this crate are valid");
+        r
+    }
+}
+
+/// Every node kind of this build, with nothing a host must configure: no worker
+/// manifests, and **no network access** for the MSA node. Enough to load, validate
+/// and replay a recipe, and the right default for a test.
 pub fn registry() -> Registry {
-    build(CoFold::new())
+    NodeEnv::new().registry()
 }
 
 /// [`registry`] with the co-fold node built against this machine's worker manifests,
-/// so its items declare what the worker needs (`needs_gpu`).
+/// so its items declare what the worker needs (`needs_gpu`). Still no network access:
+/// see [`NodeEnv`] for that.
 pub fn registry_with_workers(workers: Arc<Workers>) -> Registry {
-    build(CoFold::with_workers(workers))
-}
-
-fn build(cofold: CoFold) -> Registry {
-    let mut r = Registry::new();
-    // A spec that breaks the rules of its role is a bug in this crate, not a condition
-    // a host can handle; `every_kind_is_registered_with_its_ports_and_params` covers it.
-    r.processor(LoadStructure)
-        .and_then(|r| r.processor(LoadLigands))
-        .and_then(|r| r.processor(cofold))
-        .and_then(|r| r.processor(PoseGate))
-        .and_then(|r| r.processor(InteractionProfiler))
-        .expect("the node specs of this crate are valid");
-    r
+    NodeEnv::new().with_workers(workers).registry()
 }
 
 /// A codec per port type, so item results survive in a
 /// [`RunDirCache`](mold_graph::RunDirCache). See [`codec`](crate::codec) for the
-/// payload conventions; `Msa` has no payload type in this build and no codec.
+/// payload conventions.
 pub fn codecs() -> CodecRegistry {
     let mut c = CodecRegistry::new();
     c.register(PortType::Structure, ArenaCodec)
         .and_then(|c| c.register(PortType::Sequence, StringCodec))
+        .and_then(|c| c.register(PortType::Msa, MsaCodec))
         .and_then(|c| c.register(PortType::LigandSet, LigandSetCodec))
         .and_then(|c| c.register(PortType::PoseSet, PoseSetCodec))
         .and_then(|c| c.register(PortType::Table, PoseTableCodec))

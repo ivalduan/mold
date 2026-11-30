@@ -20,6 +20,8 @@ mold-jobs.workspace = true
 blake3.workspace = true
 polars.workspace = true
 serde_json.workspace = true
+ureq.workspace = true
+flate2.workspace = true
 
 [dev-dependencies]
 mold-recipe.workspace = true
