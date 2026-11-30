@@ -8,6 +8,8 @@
 //!   `mold run` merges them), GPUI-free and tested headless.
 //! - [`runtime`]: running the graph from the app (consent question, background
 //!   cook, cancel, summary), GPUI-free and tested headless.
+//! - [`settings`]: the user's settings file (the theme), GPUI-free and tested
+//!   headless.
 //! - `shell` (Windows only for now, like every UI crate's view): the window, menus,
 //!   the resizable layout and the panels in it.
 //!
@@ -17,6 +19,7 @@
 pub mod document;
 pub mod outputs;
 pub mod runtime;
+pub mod settings;
 
 #[cfg(test)]
 mod test_support;

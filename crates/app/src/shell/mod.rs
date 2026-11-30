@@ -16,6 +16,7 @@
 mod actions;
 mod chrome;
 mod self_test;
+mod theme;
 mod viewport;
 mod workspace;
 
@@ -58,9 +59,9 @@ impl Args {
 pub fn run(args: Args) {
     application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
-        // The canvas and the 3D view are dark; GPUI Kit starts light.
-        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
-        actions::install(cx);
+        let (settings, settings_path) = theme::load(args.self_test);
+        theme::apply(settings.theme, None, cx);
+        actions::install(cx, settings.theme);
         let bounds = Bounds::centered(None, size(px(1600.), px(960.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -72,7 +73,7 @@ pub fn run(args: Args) {
             ..Default::default()
         };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-            Workspace::new(args, window, cx)
+            Workspace::new(args, settings, settings_path, window, cx)
         });
         if let Err(error) = opened {
             eprintln!("mold-app: failed to open the window: {error:#}");

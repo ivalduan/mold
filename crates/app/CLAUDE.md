@@ -49,6 +49,7 @@ nearest `workers/` above the executable).
   renumbered), so the table for the gate is byte-for-byte the CSV `mold run` writes
   (tested); the scene puts the shared receptor first, and `PoseView` maps table pose
   ids ⇄ scene pose ids.
+- `src/settings.rs` — GPUI-free, tested headless: the user's settings file (the theme).
 - `src/runtime.rs` — GPUI-free, tested headless: run options beside the recipe, the
   consent question, the cook on a background thread with cancel, the result summary.
   `runtime/tests.rs` holds **the parity test**: the fixture recipe cooked through the
@@ -56,7 +57,8 @@ nearest `workers/` above the executable).
 - `src/shell/` — Windows only for now (like every UI crate's view):
   `workspace.rs` (root view: document, graph, panels, file actions, close prompt),
   `viewport.rs` (render host + native surface), `actions.rs` (actions, key bindings,
-  menu bar), `chrome.rs` (panel frame), `self_test.rs`.
+  menu bar), `theme.rs` (applying the theme), `chrome.rs` (panel frame),
+  `self_test.rs`.
 
 ## Design notes
 - **One copy of the graph.** It lives in `ui-graph`'s `GraphDoc` (an `Editor`, so undo
@@ -77,11 +79,14 @@ nearest `workers/` above the executable).
   focus); the Edit menu forwards to it. Binding them globally too would apply them twice.
 - **The viewport cannot take keyboard focus** (its input goes to the render thread, not
   GPUI), so "Fit" is a menu item and a panel button, not a key.
-- **One theme: dark.** GPUI Kit starts light; the canvas (`ui-graph`'s fixed palette)
-  and the 3D view are dark, so the app switches GPUI Kit to dark at start-up. A light
-  mode as a user setting needs: a palette in `ui-graph` chosen from the theme (its
-  colours are constants today), light variants of the port/badge colours, a
-  `Msg::SetLook` background from the app, and a settings file. Not done yet.
+- **Light, dark or follow the system** (View → Theme), kept in the user's settings
+  file (`settings.rs`; `$MOLD_SETTINGS`, else `%APPDATA%\Mold\settings.toml`). Dark
+  is the default. GPUI Kit's theme is the one source: the panels and the table use its
+  tokens, the node canvas picks `ui-graph`'s matching `Palette` (tested for WCAG
+  contrast in both modes), and the 3D view gets the theme's background through
+  `Msg::SetLook` whenever it changes. Atom colours stay the same in both (the
+  renderer's white figure look uses them too). The self-test switches to light and
+  back, and never reads or writes the user's file.
 - **The 3D view is optional**: no adapter or no backend → a message in the panel and on
   stderr; the rest of the app works.
 - **Editing registry vs run registry**: the app edits against `Host::registry()` (no
@@ -132,6 +137,5 @@ nearest `workers/` above the executable).
 - A 3D pick → row selection is checked by hand (it works), not in the self-test: a
   synthetic click on a ligand atom can hit the pocket side chains in front of it.
 - Provenance from an in-app run into the saved recipe.
-- Light theme as a user setting (see "One theme: dark" above).
 - Viewport context menu; a viewport click does not dismiss an open GPUI Kit dropdown
   (ADR-0003); device-lost recovery.

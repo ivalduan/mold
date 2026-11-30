@@ -27,10 +27,12 @@ use mold_ui_panels::view::{PoseTableView, SelectionHub};
 use super::Args;
 use super::actions::*;
 use super::chrome;
+use super::theme;
 use super::viewport::ViewportPanel;
 use crate::document::{self, Document};
 use crate::outputs::{self, NotShown, Shown};
 use crate::runtime::{self, Cook, CookEvent, Summary};
+use crate::settings::{Settings, Theme};
 use polars::prelude::DataFrame;
 
 pub struct Workspace {
@@ -63,6 +65,11 @@ pub struct Workspace {
     last_run: Option<ItemGraph>,
     /// Which node the table shows, and how many rows.
     table_source: Option<(NodeId, usize)>,
+    settings: Settings,
+    /// Where `settings` are kept; none in the self-test, which never writes them.
+    settings_path: Option<PathBuf>,
+    /// Follows the system's light/dark while the theme is "Follow system".
+    _appearance: Subscription,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -75,7 +82,13 @@ impl std::fmt::Debug for Workspace {
 }
 
 impl Workspace {
-    pub fn new(args: Args, window: &mut Window, cx: &mut App) -> Entity<Self> {
+    pub fn new(
+        args: Args,
+        settings: Settings,
+        settings_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
         let (host, status) = match Host::discover(args.workers.as_deref()) {
             Ok(host) => {
                 let names: Vec<&str> = host.workers.names().collect();
@@ -125,6 +138,13 @@ impl Workspace {
                 run_generation: 0,
                 last_run: None,
                 table_source: None,
+                settings,
+                settings_path,
+                _appearance: cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
+                    if this.settings.theme == Theme::System {
+                        theme::apply(Theme::System, Some(window), cx);
+                    }
+                }),
             };
             this.adopt(graph, canvas, window, cx);
             this
@@ -734,6 +754,25 @@ impl Workspace {
         self.viewport.update(cx, |v, cx| v.clear(cx));
     }
 
+    // ---- the theme --------------------------------------------------------------------
+
+    /// View → Theme: apply it, check it in the menu, and keep it in the settings.
+    pub(super) fn set_theme(&mut self, choice: Theme, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.theme = choice;
+        theme::apply(choice, Some(window), cx);
+        set_menus(choice, cx);
+        self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
+        let saved = match &self.settings_path {
+            Some(path) => self.settings.save(path),
+            None => Ok(()),
+        };
+        self.status = match saved {
+            Ok(()) => format!("theme: {}", choice.label().to_lowercase()).into(),
+            Err(e) => format!("theme: {} (not kept: {e})", choice.label().to_lowercase()).into(),
+        };
+        cx.notify();
+    }
+
     // ---- for the self-test ------------------------------------------------------------
 
     pub(super) fn viewport_state(&self, cx: &App) -> (bool, Option<String>) {
@@ -759,6 +798,10 @@ impl Workspace {
             scene: self.viewport.read(cx).scene_size(),
             focused: self.viewport.read(cx).focused().map(|p| p.0),
             table_rows: self.table_source.as_ref().map(|(_, rows)| *rows),
+            dark: cx.theme().is_dark(),
+            canvas_dark: *mold_ui_graph::view::Palette::current(cx)
+                == mold_ui_graph::view::Palette::DARK,
+            background: self.viewport.read(cx).background(),
             badges: {
                 let doc = self.graph.read(cx);
                 doc.graph()
@@ -875,6 +918,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_fit))
             .on_action(cx.listener(Self::on_run))
             .on_action(cx.listener(Self::on_cancel_run))
+            .on_action(cx.listener(|this, _: &ThemeDark, w, cx| this.set_theme(Theme::Dark, w, cx)))
+            .on_action(
+                cx.listener(|this, _: &ThemeLight, w, cx| this.set_theme(Theme::Light, w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ThemeSystem, w, cx| this.set_theme(Theme::System, w, cx)),
+            )
             .child(
                 div()
                     .flex()
