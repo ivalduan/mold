@@ -6,7 +6,7 @@ set -euo pipefail
 
 HEADLESS_CRATES=(
   mold-mol mold-chem mold-geom mold-render
-  mold-graph mold-nodes mold-jobs mold-recipe mold-cli
+  mold-graph mold-nodes mold-jobs mold-recipe mold-session mold-cli
   mold-mock-cofold
 )
 FORBIDDEN='^(gpui|gpui-[a-z0-9_-]+|gpui_[a-z0-9_]+|mold-ui-[a-z-]+|mold-app) '

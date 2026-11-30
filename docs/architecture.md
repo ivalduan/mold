@@ -17,6 +17,7 @@ flowchart TB
     nodes["nodes<br/>the 11 v0.1 nodes"]
     jobs["jobs<br/>worker supervision"]
     recipe["recipe + cli<br/>TOML, replay"]
+    session["session<br/>run wiring, consent"]
   end
   subgraph CORE["Domain core: no GPUI, no async"]
     mol["mol<br/>arena, PDB/mmCIF"]
@@ -43,7 +44,8 @@ Allowed internal edges (as wired in each `Cargo.toml`):
 | jobs | none |
 | nodes | mol, chem, geom, graph, jobs |
 | recipe | graph |
-| cli | graph, recipe, nodes, jobs |
+| session | graph, recipe, nodes, jobs |
+| cli | graph, recipe, nodes, jobs, session |
 | ui-viewport | mol, render |
 | ui-graph | graph |
 | ui-panels | mol |
