@@ -19,7 +19,10 @@ run, through `mold-session`).
 - Anything painted over the viewport uses `deferred(..)` (ADR-0003).
 
 ## Acceptance tests (the v0.1 definition of done, end to end)
-- [ ] Fresh clone to running demo in under 10 minutes (one command).
+- [x] Fresh clone to running demo in under 10 minutes (one command). *(`scripts/demo.ps1
+  -SelfTest` from a fresh clone, 2026-11-30, RTX 5060 Laptop: **4 min 25 s**: release
+  build 4:17, DXC fetch, self-test with 300 poses. Crates were already in the local
+  cargo registry, so a first-ever machine adds their download.)*
 - [ ] The 11-node graph runs on the fixture; 300 co-folded poses scrub at 60 FPS. *(Until
   the `chem` nodes exist, the demo recipe co-folds the reference ligand 300 times with
   the mock worker: 300 poses reach the 3D view and the table; product owner,
