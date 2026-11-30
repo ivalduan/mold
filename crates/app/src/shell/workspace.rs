@@ -16,9 +16,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{AppMenuBar, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::*;
-use mold_graph::{Editor, Graph, NodeId, Registry};
+use mold_graph::{Editor, Graph, ItemGraph, NodeId, Registry};
 use mold_jobs::Workers;
-use mold_session::{Error, Host};
+use mold_session::{Error, Host, Notice};
 use mold_ui_graph::canvas::{GraphDoc, Renderers, Vec2};
 use mold_ui_graph::view::{DefaultNodeRenderer, GraphCanvas};
 use mold_ui_panels::table::PoseTableModel;
@@ -29,6 +29,7 @@ use super::actions::*;
 use super::chrome;
 use super::viewport::ViewportPanel;
 use crate::document::{self, Document};
+use crate::runtime::{self, Cook, CookEvent, Summary};
 
 pub struct Workspace {
     host: Host,
@@ -51,6 +52,13 @@ pub struct Workspace {
     status: SharedString,
     /// Set once the user agreed to close, so the close is not asked about twice.
     closing: bool,
+    /// The cook in progress, if any. Dropping it cancels it and stops its workers.
+    cook: Option<Cook>,
+    /// Bumped whenever the graph on screen is replaced or a run starts, so events
+    /// of an older run never reach the badges of a newer graph.
+    run_generation: u64,
+    /// The items of the last run that ended, for inspecting outputs.
+    last_run: Option<ItemGraph>,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -109,6 +117,9 @@ impl Workspace {
                 title: String::new(),
                 status: status.into(),
                 closing: false,
+                cook: None,
+                run_generation: 0,
+                last_run: None,
             };
             this.adopt(graph, canvas, window, cx);
             this
@@ -138,6 +149,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A run belongs to the graph it was started on.
+        self.cook = None;
+        self.last_run = None;
+        self.run_generation += 1;
         canvas.update(cx, |c, _| {
             c.on_inspect(|id, _, _| {
                 // Inspecting a node's output needs a run; wired with the runtime.
@@ -433,6 +448,223 @@ impl Workspace {
         }
     }
 
+    // ---- running the graph ------------------------------------------------------------
+
+    pub(super) fn is_running(&self) -> bool {
+        self.cook.is_some()
+    }
+
+    /// Run every node of the graph on screen, as `mold run` would. Asks first if a
+    /// node would send a sequence off this machine (ADR-0014): the app's answer is
+    /// the command line's `--allow-network`, for this run only.
+    pub(super) fn on_run(&mut self, _: &RunGraph, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running() {
+            return;
+        }
+        let graph = self.graph.read(cx).graph().clone();
+        if graph.nodes.is_empty() {
+            self.status = "nothing to run: the graph is empty".into();
+            cx.notify();
+            return;
+        }
+        let unbound = graph.unbound_inputs(&self.registry);
+        if !unbound.is_empty() {
+            let list: Vec<String> = unbound
+                .iter()
+                .map(|(node, input)| format!("`{node}.{input}`"))
+                .collect();
+            let detail = format!(
+                "Connect {} before running. A half-wired graph can be saved, not run.",
+                list.join(", ")
+            );
+            self.error("Some inputs are not connected", detail, window, cx);
+            return;
+        }
+        let destinations = self.host.network_destinations(&graph, &self.registry, None);
+        if destinations.is_empty() {
+            self.start_run(graph, false, window, cx);
+            return;
+        }
+        let (headline, detail) = runtime::consent_question(&destinations);
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &headline,
+            Some(&detail),
+            &["Send and run", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update_in(cx, |this, window, cx| {
+                    this.start_run(graph, true, window, cx)
+                })
+                .ok();
+            } else {
+                this.update(cx, |this, cx| {
+                    this.status = "run cancelled: nothing was sent".into();
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Prepare through `mold-session` (the same path as `mold run`), confirm a remote
+    /// executor, then cook on a background thread.
+    fn start_run(
+        &mut self,
+        graph: Graph,
+        allow_network: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opts = runtime::run_options(self.document.path(), allow_network);
+        let mut notices = Vec::new();
+        let prepared = mold_session::prepare(&self.host, &graph, &opts, &mut |n| notices.push(n));
+        let run = match prepared {
+            Ok(run) => run,
+            Err(e) => {
+                self.error("Cannot run the graph", e.message, window, cx);
+                return;
+            }
+        };
+        for n in &notices {
+            eprintln!("mold-app: {}", n.text());
+        }
+        if let Some(n) = notices.iter().find(|n| matches!(n, Notice::Warning(_))) {
+            self.status = format!("warning: {}", n.text()).into();
+        }
+        // Product principle #4 for executors: the MSA destinations were already asked
+        // about; a remote executor is asked about here, before anything is sent.
+        if run.executors.remote_keys(&run.graph).is_empty() {
+            self.cook(run, cx);
+            return;
+        }
+        let detail = notices
+            .iter()
+            .filter(|n| matches!(n, Notice::Leaves(t) if t.starts_with("executor")))
+            .map(Notice::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Run on another machine?",
+            Some(&detail),
+            &["Run", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let go = answer.await == Ok(0);
+            this.update(cx, |this, cx| {
+                if go {
+                    this.cook(run, cx);
+                } else {
+                    this.status = "run cancelled: nothing was sent".into();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn cook(&mut self, run: mold_session::Run, cx: &mut Context<Self>) {
+        self.run_generation += 1;
+        let generation = self.run_generation;
+        self.graph.update(cx, |d, cx| {
+            d.eval_mut().clear();
+            cx.notify();
+        });
+        let mut cook = Cook::start(run);
+        let events = cook.take_events().expect("a new cook has its events");
+        self.cook = Some(cook);
+        self.status = "running…".into();
+        cx.spawn(async move |this, cx| {
+            let mut events = events;
+            loop {
+                let (back, event) = cx
+                    .background_spawn(async move {
+                        let event = events.recv();
+                        (events, event)
+                    })
+                    .await;
+                events = back;
+                let Ok(event) = event else { break };
+                let done = matches!(event, CookEvent::Done { .. });
+                let alive = this
+                    .update(cx, |this, cx| this.on_cook_event(generation, event, cx))
+                    .is_ok();
+                if done || !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn on_cook_event(&mut self, generation: u64, event: CookEvent, cx: &mut Context<Self>) {
+        if generation != self.run_generation {
+            return;
+        }
+        match event {
+            CookEvent::Item(item) => self.graph.update(cx, |d, cx| {
+                d.eval_mut().observe(&item);
+                cx.notify();
+            }),
+            CookEvent::Done { result, warnings } => {
+                let cancelled = self.cook.take().is_some_and(|c| c.is_cancelled());
+                for w in &warnings {
+                    eprintln!("mold-app: warning: {w}");
+                }
+                self.status = match result {
+                    Ok(items) => {
+                        let summary = Summary::of(&items);
+                        self.last_run = Some(items);
+                        match (cancelled, summary.is_ok()) {
+                            (true, _) => format!("run cancelled: {summary}"),
+                            (false, true) => format!("ran: {summary}"),
+                            (false, false) => format!("run failed: {summary}"),
+                        }
+                    }
+                    Err(e) => format!("run failed: {}", e.message),
+                }
+                .into();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn on_cancel_run(&mut self, _: &CancelRun, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cook) = &self.cook {
+            cook.cancel();
+            self.status = "cancelling…".into();
+            cx.notify();
+        }
+    }
+
+    /// The Run / Cancel button for the graph panel's header.
+    fn run_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.is_running() {
+            Button::new("cancel-run")
+                .xsmall()
+                .danger()
+                .label("Cancel  ⇧F5")
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.on_cancel_run(&CancelRun, window, cx)),
+                )
+                .into_any_element()
+        } else {
+            Button::new("run")
+                .xsmall()
+                .primary()
+                .label("Run ▶  F5")
+                .on_click(cx.listener(|this, _, window, cx| this.on_run(&RunGraph, window, cx)))
+                .into_any_element()
+        }
+    }
+
     // ---- for the self-test ------------------------------------------------------------
 
     pub(super) fn viewport_state(&self, cx: &App) -> (bool, Option<String>) {
@@ -445,6 +677,16 @@ impl Workspace {
             title: self.title.clone(),
             nodes: self.graph.read(cx).graph().nodes.len(),
             modified: self.modified,
+            status: self.status.to_string(),
+            badges: {
+                let doc = self.graph.read(cx);
+                doc.graph()
+                    .nodes
+                    .keys()
+                    .filter_map(|id| doc.eval().get(id))
+                    .map(|s| format!("{s:?}"))
+                    .collect()
+            },
         }
     }
 
@@ -486,7 +728,8 @@ impl Workspace {
         } else {
             self.canvas.clone().into_any_element()
         };
-        chrome::panel(title, [add], body, cx)
+        let run = self.run_button(cx);
+        chrome::panel(title, [add, run], body, cx)
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> Div {
@@ -542,6 +785,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_fit))
+            .on_action(cx.listener(Self::on_run))
+            .on_action(cx.listener(Self::on_cancel_run))
             .child(
                 div()
                     .flex()

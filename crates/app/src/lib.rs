@@ -4,6 +4,8 @@
 //!
 //! - [`document`]: the open recipe (path, what is on disk, modified or not),
 //!   GPUI-free and tested headless.
+//! - [`runtime`]: running the graph from the app (consent question, background
+//!   cook, cancel, summary), GPUI-free and tested headless.
 //! - `shell` (Windows only for now, like every UI crate's view): the window, menus,
 //!   the resizable layout and the panels in it.
 //!
@@ -11,6 +13,7 @@
 //! down, and how a graph is run belongs to `mold-session`.
 
 pub mod document;
+pub mod runtime;
 
 #[cfg(windows)]
 pub mod shell;

@@ -19,6 +19,8 @@ actions!(
         Redo,
         DeleteSelection,
         FitView,
+        RunGraph,
+        CancelRun,
     ]
 );
 
@@ -30,6 +32,8 @@ pub fn install(cx: &mut App) {
         KeyBinding::new("ctrl-s", SaveRecipe, None),
         KeyBinding::new("ctrl-shift-s", SaveRecipeAs, None),
         KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("f5", RunGraph, None),
+        KeyBinding::new("shift-f5", CancelRun, None),
     ]);
     // GPUI Kit's in-window menu bar (Windows has no app-level menu bar) reads the
     // menus from its global state; the platform gets its own copy.
@@ -53,6 +57,10 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("Redo  (Ctrl+Y on the canvas)", Redo),
             MenuItem::separator(),
             MenuItem::action("Delete selected nodes", DeleteSelection),
+        ]),
+        Menu::new("Graph").items([
+            MenuItem::action("Run", RunGraph),
+            MenuItem::action("Cancel run", CancelRun),
         ]),
         Menu::new("View").items([MenuItem::action("Fit 3D view", FitView)]),
     ]

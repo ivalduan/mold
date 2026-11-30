@@ -56,6 +56,41 @@ pub fn run(cx: &mut Context<Workspace>, window: &mut Window) {
             failures.push("a freshly opened recipe shows as modified".into());
         }
 
+        if opened.nodes > 0 {
+            phase("run");
+            this.update_in(cx, |this, window, cx| {
+                this.on_run(&super::RunGraph, window, cx)
+            })
+            .ok();
+            let started_run = Instant::now();
+            while this
+                .update(cx, |this, _| this.is_running())
+                .unwrap_or(false)
+                && started_run.elapsed() < Duration::from_secs(120)
+            {
+                wait(100).await;
+            }
+            let ran = this.update(cx, |this, cx| this.facts(cx)).expect("alive");
+            println!(
+                "status {:?} after {:.1} s; badges {:?}",
+                ran.status,
+                started_run.elapsed().as_secs_f32(),
+                ran.badges
+            );
+            if !ran.status.starts_with("ran: ") {
+                failures.push(format!("the run did not succeed: {:?}", ran.status));
+            }
+            if ran.badges.len() != ran.nodes || ran.badges.iter().any(|b| b != "Cached") {
+                failures.push(format!(
+                    "after the run every node should be done: {:?}",
+                    ran.badges
+                ));
+            }
+            if ran.modified {
+                failures.push("running the graph marked the document modified".into());
+            }
+        }
+
         phase("save-as");
         let dir = std::env::temp_dir().join(format!("mold-app-self-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -146,4 +181,7 @@ pub struct Facts {
     pub title: String,
     pub nodes: usize,
     pub modified: bool,
+    pub status: String,
+    /// Each node's evaluation badge, in node-id order.
+    pub badges: Vec<String>,
 }
