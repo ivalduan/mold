@@ -10,8 +10,8 @@ A step earns a node when it has its own cache key, failure mode or runtime. A st
 | Prepare Receptor | `Structure` → `Structure` | `mol` (protonation, altlocs, waters, chains) | not built |
 | Load Ligands | path → `LigandSet` | `chem` (SMILES, SDF, CSV) | **built, SDF only** (`load_ligands`) |
 | Prepare Ligands | `LigandSet` → `LigandSet` | `chem` (standardize, stereo, tautomers) | not built (needs `chem`) |
-| MSA Query | `Sequence` → `Msa` | MSA provider trait (below) | not built (needs the trait + network) |
-| Co-fold / Dock Runner | `Structure`, `LigandSet`, `Msa` → `PoseSet` | `jobs` + a worker. The only GPU node; checkpoint per pose | **built** (`cofold`), no `Msa` port yet |
+| MSA Query | `Sequence` → `Msa` | `MsaProvider` (below): `.a3m` import, ColabFold server | **built** (`msa_query`) |
+| Co-fold / Dock Runner | `Structure`, `LigandSet`, `Msa` → `PoseSet` | `jobs` + a worker. The only GPU node; checkpoint per pose | **built** (`cofold`), `Msa` port **optional** |
 | Pose Gate | `PoseSet` → `PoseSet`, `Table` | `geom` | **built** (`pose_gate`) |
 | Interaction Profiler | `PoseSet`, `Structure` → `Table` | `geom` | **built** (`interaction_profiler`), no `Structure` port |
 | Align to Reference | `PoseSet`, `Structure` → `PoseSet`, `Table` | `geom` | not built |
@@ -19,6 +19,8 @@ A step earns a node when it has its own cache key, failure mode or runtime. A st
 | Linked 3D + SAR | `PoseSet`, `Table` → terminal | output sink; the UI renders it | not built |
 
 `mold_nodes::registry()` returns a `mold_graph::Registry` with every kind above that is built; `registry_with_workers(workers)` is the same with the co-fold node able to read `Needs` off a worker manifest. `mold_nodes::codecs()` returns the `CodecRegistry` a `RunDirCache` needs. Kind strings are in `mold_nodes::kinds`.
+
+**`NodeEnv` is the host's way in**, for the two nodes that reach outside the process: `NodeEnv::new().with_workers(w).allow_network(yes).with_msa_cache(dir).registry()`. Both defaults are the cautious ones — no manifests, and **no network access**, so `registry()` cannot send a sequence anywhere. `NodeEnv::msa_providers()` hands back the provider set, which a host needs to report destinations before cooking (`msa_destinations`).
 
 ## Port payloads (this crate owns the convention)
 
@@ -30,7 +32,7 @@ A step earns a node when it has its own cache key, failure mode or runtime. A st
 | `PoseSet` | `mold_nodes::PoseSet` | `mold-nodes/pose-set` |
 | `Table` | `polars::prelude::DataFrame` | `mold-nodes/pose-table` |
 | `Scalar` | `i64` or `f64` | `mold-graph/i64`, `mold-graph/f64` |
-| `Msa` | — (no producer in this build) | — |
+| `Msa` | `mold_nodes::Msa` (A3M text + which provider answered) | `mold-nodes/msa` |
 
 A `PoseSet` carries **the shared receptor, the ligand poses and the pose table together** (poses hold the ligand only, superimposed over one receptor: the 2026-11-27 decision, full complexes on demand). That is why the Pose Gate and the Interaction Profiler take no `Structure` input, against the table above: the receptor is already in the set, and a second input could disagree with it. `pose_id` indexes the set's own arena; a sink merging several sets renumbers.
 
@@ -47,12 +49,25 @@ The default is `polymer` because physically a modified residue *is* protein — 
 
 Both numbers are asserted in `tests/protein_rule.rs` with `detect_covalent = false`, so `clash_count` is the raw count PoseBusters reports. With the gate's own covalent detection on (the default) that pose reports 62: the detector finds a plausible C–S pair in a pose shoved 4 Å into the protein and excludes its neighbourhood. `clash_count` is always the number the verdict used.
 
-## MSA Query specifics (decided, see docs/architecture.md#msa)
-- MSA belongs to this node, cached on a **receptor sequence hash**, not hidden inside co-fold.
-- `MsaProvider` trait from the first commit. v0.1 implementation: public ColabFold MSA server, **serial, rate-limited, never fans out**; `.a3m` cached beside the recipe.
-- `.a3m` import is always available and makes no network call.
-- Before sending, the node states where the sequence is going; the recipe records which provider answered.
-- **The `mold-graph` blocker is gone** (optional input ports, `PortSpec::optional`): co-fold declares the port as `.optional_broadcast_input("msa", PortType::Msa)` and reads it with `ctx.opt_input::<Msa>("msa")?` — `None` means no MSA node is connected, and that absence is part of the item key, so connecting MSA Query later re-cooks co-fold and its dependants only. A graph without an MSA node still evaluates, and a recipe without the port is unchanged (an unconnected input is simply absent).
+## MSA Query specifics ([ADR-0014](../../adr/0014-msa-provider-and-consent.md), docs/architecture.md#msa)
+
+Built. The decisions, and where each one lives in the code:
+
+| | |
+|---|---|
+| **Its own node**, never inside co-fold | `msa/node.rs`. One item per sequence, read by co-fold as a *broadcast* input, so one target × 500 ligands is one MSA |
+| **`MsaProvider` trait** | `msa/mod.rs`: `id`, `endpoint(params)`, `fingerprint(params)`, `params()`, `cacheable(params)`, `fetch(request)`. A private endpoint, a self-hosted MMseqs2 or a no-retention service is a new provider and **no change to the node**: `params()` is how it brings its own knobs, which the node declares as the union |
+| **`a3m` import** | `msa/a3m.rs`. Always available, **no network call**, no consent. The path CI takes |
+| **`colabfold`** | `msa/colabfold.rs`. `POST /ticket/msa` → poll `GET /ticket/<id>` → `GET /result/download/<id>`. Serial; `RATELIMIT` is retried with a back-off, never worked around. `endpoint` is a **parameter**, so a mirror is configuration and a test double is a local listener |
+| **Consent** | `NetworkAccess`, default `Denied`. A provider whose `endpoint()` is `Some` fails **before the first byte** unless the host allowed it (`mold run --allow-network`). Enforced in the node, so the app inherits it; the CLI checks first only to fail early with a good message and exit 6 |
+| **Where it runs** | The controller, by construction: it implements `cook` and no command path, so `prepare` returns `None` and `mold-jobs` cooks it in process whatever executor the recipe names (ADR-0009 §2). Sending the sequence to a worker host as well would mean it leaves twice; there is no code path that does |
+| **The `.a3m` cache** | `<recipe dir>/.mold-msa/<provider>/<sequence hash>.<provider revision>.a3m`. Keyed by the sequence hash, so a second graph or a second receptor file with the same sequence asks no server; the 8-hex revision of `MsaProvider::fingerprint` says *which database*, so repointing `endpoint` cannot be served the old server's answer. Only a provider that `cacheable()` writes one — an import is not copied |
+| **The alignment must match** | `verify_query` (default `true`) refuses an alignment whose query row is not this node's sequence, naming the first difference |
+| **Provenance** | the cook adds `provider`, `endpoint`, `depth`, `sequence_hash`, `source` and `from_cache` as attributes; the CLI lifts the first three into `[provenance.<id>]` |
+
+**What is in the cache key** — the `provider` parameter, every other parameter, `MsaProvider::fingerprint` (the imported file's bytes; the resolved endpoint) and the upstream `Sequence` item's key. **Not** in it: the consent flag, the `.a3m` file cache and the executor, because none of them changes the answer.
+
+**Co-fold's `Msa` port is optional** (`optional_broadcast_input`, graph #33), read with `ctx.inputs.opt_one_as::<Msa>("msa")?`: `None` is "no MSA node is connected". A graph without one cooks with the keys it had before the port existed; connecting MSA Query re-cooks co-fold and its dependants and nothing else; disconnecting it returns to the earlier keys, which are still cache hits. Connected, the alignment is written into the item's run directory as `msa.a3m`, staged, and named in the `JobSpec` — a worker that does not read it ignores the entry.
 
 ## Co-fold specifics
 Model version is a **worker manifest field** (pin open-weights Boltz-2; Boltz 2.1 is reportedly closed/API-only). Never bury the pin in code. `Processor::needs` reads the same manifest.
@@ -66,10 +81,16 @@ Model version is a **worker manifest field** (pin open-weights Boltz-2; Boltz 2.
 - Write `docs/authoring-a-node.md` before the fifth node, not after. **Done** — and it quotes `tests/twelfth_node.rs`, so it cannot drift.
 
 ## May depend on
-`mol`, `chem`, `geom`, `graph`, `jobs`, an HTTP client for MSA. **Never** GPUI.
+`mol`, `chem`, `geom`, `graph`, `jobs`, `ureq` + `flate2` (the MSA server; blocking, **no async runtime** — ADR-0014 §8). **Never** GPUI.
 
 ## Acceptance tests
-- [ ] The full 11-node graph runs end-to-end against `mock-cofold` and the fixture, with no GPU and no Python. **Five of eleven nodes**: `tests/fixture_graph.rs` cooks `load_structure + load_ligands → cofold → pose_gate` on `mock-cofold` through `jobs`' local executor, with no GPU and no Python — the spine (load, fan out per ligand, run a worker, collect streamed poses, gate them). Tick this row when the remaining six nodes exist.
+- [ ] The full 11-node graph runs end-to-end against `mock-cofold` and the fixture, with no GPU and no Python. **Six of eleven nodes**: `tests/fixture_graph.rs` cooks `load_structure + load_ligands → cofold → pose_gate` and `tests/msa_a3m.rs` cooks `load_structure → msa_query → cofold → pose_gate`, both on `mock-cofold` through `jobs`' local executor, with no GPU, no Python and **no network**. Tick this row when the remaining five nodes exist.
+- [x] The `.a3m` import path cooks end to end through a graph and reaches the worker, offline. (`tests/msa_a3m.rs`: the committed `fixtures/egfr/receptor.a3m` parsed, cached, fed to co-fold as a staged `msa.a3m`, with the executor's own notice proving the MSA node cooked in this process.)
+- [x] The committed alignment is an alignment of the committed receptor. (`the_fixture_alignment_is_an_alignment_of_the_fixture_receptor`: the a3m's query row equals `seq::sequence` for `receptor.cif`, so the fixture and the loader cannot drift apart.)
+- [x] Co-fold's `Msa` input is optional, and connecting it re-cooks co-fold and the gate and nothing else. (`co_folds_msa_port_is_optional_and_is_part_of_its_cache_key`: keys recorded without the node, changed with it, and identical again — as cache hits — when it is disconnected.)
+- [x] A network provider is driven against a local double, never the real server: a successful query, a rate limit and its back-off, HTTP 429, a service error, an unreachable endpoint, four shapes of malformed answer, and no cache entry written for any failure. (`tests/msa_network.rs`, 12 tests.)
+- [x] Without permission, **nothing is sent**: the double received zero requests. (`without_permission_nothing_is_sent_at_all`, and `crates/cli/tests/msa.rs` for the headless run's exit code and message.)
+- [x] Changing the provider, or the endpoint, re-cooks the MSA node and co-fold. (`changing_the_provider_or_the_endpoint_re_cooks_the_node_and_co_fold`.)
 - [x] Changing a gate threshold re-runs the gate only (not co-fold, not MSA). (`changing_a_gate_threshold_re_runs_the_gate_only`: item states plus a count of `job.json` files under the run root, so "the worker did not run again" is observed, not inferred.)
 - [x] A twelfth node can be added in one file under 100 lines (prove it with a test node). (`tests/twelfth_node.rs`: a complete `pose_count` node and its test, 82 lines, with the file's own line count asserted.)
 - [x] A `RunDirCache` survives a restart: a second process reports every item cached and cooks nothing. (`a_second_process_finds_the_whole_graph_in_the_run_directory`, re-running the test binary as a real first process; an empty `take_events()` proves every payload has a codec.)
@@ -87,7 +108,7 @@ Model version is a **worker manifest field** (pin open-weights Boltz-2; Boltz 2.
 |---|---|
 | Prepare Receptor, Align to Reference, Join Metrics, Linked 3D + SAR | nothing missing — straight `geom`/polars work |
 | Prepare Ligands, SMILES in Load Ligands (`fixtures/egfr/ligands.smi`, 395 ligands) | `chem` (RDKit, ADR-0006) |
-| MSA Query | the `MsaProvider` trait and an HTTP client. The optional input port in `mold-graph` is **done**: declare the `Msa` port with `optional_broadcast_input` (see MSA Query specifics above) |
+| Pairing mode for multimer MSAs (`/ticket/pair`) | nothing in `graph`: a second provider method and a node parameter (ADR-0014 §9) |
 | `ContactConfig` as parameters on the Interaction Profiler | nothing — nine more `ParamSpec`s, left out to keep the first PR reviewable |
 | `GateConfig::volume` (the overlap grid) as parameters | nothing — a numerical detail of one check, not a knob |
 | Streaming partials without recopying | `collect_event` rebuilds the item's `PoseSet` per event (fine for `samples` ≈ 10, O(n²) for hundreds) |

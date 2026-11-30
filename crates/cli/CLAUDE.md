@@ -35,20 +35,24 @@ pose_table_csv, Written}`.
 | `-t, --targets NODE` | cook and write only these node ids and what they need. Repeatable, comma-separated |
 | `--workers DIR` | worker manifests. Default `$MOLD_WORKERS`, else the nearest `workers/` directory at or above the executable |
 | `--save-provenance FILE` | write the recipe back there with what answered. Canonical form: **comments are not preserved**, which is why it takes a path rather than editing in place |
+| `--allow-network` | let an MSA provider send the receptor sequence to the server the recipe names. **Off by default**, and the only way to turn it on ([ADR-0014](../../adr/0014-msa-provider-and-consent.md)) |
 | `--no-outputs` | cook and report, write nothing |
 | `-q, --quiet` / `-v, --verbose` | these tune **stderr** only: `-q` silences progress, `-v` shows every item state change, `-vv` adds executor notices |
 
-`mold check <recipe.toml>` loads and validates a recipe and resolves its executor
-keys without cooking anything.
+`mold check <recipe.toml>` loads and validates a recipe, resolves its executor keys
+and reports whether `run` would need `--allow-network`, without cooking anything and
+without sending anything.
 
 ### Exit codes
 0 ok · 1 an item failed, was cancelled, or a node generated no items · 2 the command
 line is wrong · 3 the recipe is invalid (message as `<file>:<line>:<column>: …`) ·
 4 this machine is misconfigured (unknown executor key, bad profile or manifest;
-nothing ran) · 5 a file could not be read or written.
+nothing ran) · 5 a file could not be read or written · **6 the recipe would send data
+off this machine and `--allow-network` was not given; nothing was sent**.
 
 3 vs 4 is the point: a script can tell "this recipe is wrong" from "this machine is
-wrong" from "an item failed".
+wrong" from "an item failed". 6 joins them: "this needs permission" is none of those,
+and a script that reacts to it can add the flag or point the node at a local `.a3m`.
 
 ### Streams
 **Progress on stderr, results on stdout**, so `mold run r.toml > results` works.
@@ -56,6 +60,32 @@ Progress is graph's `Observer`: one line per item state change, and at the defau
 verbosity only the interesting ones, so a fully cached run prints nothing at all.
 Warnings (an unreadable cache entry, an unknown worker, a remote executor) go to
 stderr whatever the verbosity.
+
+### Nothing leaves this machine by default
+Product principle #4, for the one node that queries a server (ADR-0014 §3, product
+owner 2026-11-30):
+
+- A recipe whose MSA Query node names a **network** provider (`provider = "colabfold"`)
+  makes `run` **fail with exit 6 before anything is sent** unless `--allow-network` is
+  on the command line. The message names the node, the provider and the endpoint, says
+  *nothing was sent*, and gives both ways forward: the flag, or `provider = "a3m"` with
+  a `path`.
+- **No recipe field grants it, and no environment variable.** A recipe and an exported
+  variable both travel; consent belongs to whoever runs the command. The recipe names
+  the provider — that is the request, not the grant.
+- With the flag, the provider and the endpoint go to **stderr before the cook starts**,
+  whatever the verbosity, exactly as a remote SSH executor is announced.
+- `--targets` narrows it: a node that will not cook sends nothing, so it needs no
+  permission.
+- The refusal is on **what the recipe names**, not on whether this run would have hit a
+  cache. It therefore also refuses a run whose alignment is already cached, which is
+  deliberate: the same answer on a cold machine as on a warm one, failing closed, for
+  the price of one flag.
+- A fetched `.a3m` is cached in **`<recipe dir>/.mold-msa`** (`MSA_CACHE_DIR`), keyed by
+  the sequence hash — beside the recipe, never user-level, and git-ignored. Clearing the
+  run directory therefore does not buy a public server's compute again.
+- `mold check` reports the same thing and sends nothing. It stays **exit 0**: the recipe
+  is valid, it just needs a flag to run.
 
 ### What it writes
 One file per **output port** of every terminal node (or of `--targets`), named
@@ -82,7 +112,10 @@ merged set, so row *i* of the CSV is record *i* of the SDF.
   `Profiles::add_toml`: what an executor key means is `jobs`' to decide.
 - **Provenance is cheap, so it is recorded**: per node that ran, the `worker`
   parameter it resolved to plus the `model` and `model_version` its manifest pins
-  (the model version is a manifest field, never a param — `crates/nodes/CLAUDE.md`).
+  (the model version is a manifest field, never a param — `crates/nodes/CLAUDE.md`),
+  and for an MSA node the `provider` that answered, the `endpoint` it used (absent for
+  a local import) and the alignment's `depth`. Those three are read off the item's
+  attributes, so the CLI needs to know nothing about providers.
   Records of nodes that did not run are left as the recipe had them.
 - **`mold --version` is the workspace version** (`0.0.0` until we release).
 
@@ -93,6 +126,13 @@ merged set, so row *i* of the CSV is record *i* of the SDF.
 - `tests/errors.rs` — one test per exit code, each asserting the code *and* the
   message: invalid recipes (with line and column), an unbound input, an unknown
   executor key, a failed item, a missing file, a bad command line.
+- `tests/msa.rs` — the consent gate end to end, against a **local listener** bound to
+  `127.0.0.1:0` in the test process (never the real MSA server, and nothing assumed
+  about which port is free): the refusal with exit 6 and an empty request log, `check`
+  reporting the need without sending, the announcement arriving even when the very
+  first request fails, an allowed run that caches its `.a3m` beside the recipe and
+  records `provider`/`endpoint`/`depth`, the `.a3m` import needing no permission, and
+  `--targets` narrowing what counts.
 - `src/args.rs`, `src/out.rs`, `src/lib.rs` — unit tests for the command line, the
   CSV/SDF text and the small decisions (default run directory, exit codes).
 
