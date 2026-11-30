@@ -17,7 +17,7 @@ If you are the **orchestrator** in the main checkout (briefing agents, reviewing
 7. **Open source, all of it.** Apache-2.0.
 
 ## Architecture rules (CI enforces the first)
-- **No crate below the UI band depends on GPUI**: `mol`, `chem`, `geom`, `render`, `graph`, `nodes`, `jobs`, `recipe`, `cli` build and test headless. `scripts/check-layering.sh` fails the build otherwise.
+- **No crate below the UI band depends on GPUI**: `mol`, `chem`, `geom`, `render`, `graph`, `nodes`, `jobs`, `recipe`, `session`, `cli` build and test headless. `scripts/check-layering.sh` fails the build otherwise.
 - **Rust owns the interactive loop** (parsing, geometry, filtering, rendering). **Python owns anything with a neural network or force field**, always in a separate process. Nothing that loads a GPU model is linked into a binary.
 - GPL tools (e.g. gnina) are only ever invoked as subprocesses. Record every third-party dependency in [THIRD_PARTY.md](THIRD_PARTY.md) with "linked" or "subprocess".
 - Coordinates live only in the `mol` arena; metrics live only in the pose table. One `Selection` value, owned by no panel.

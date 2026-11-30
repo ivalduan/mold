@@ -5,8 +5,11 @@ format and the workstream's acceptance tests.
 
 `mold` is the headless half of product principle #2: a recipe diffs in Git **and
 replays headless**. It reaches only into the orchestration and domain bands — never
-GPUI, never an async runtime — and everything it needs to run comes from
-`mold_recipe`, `mold_nodes`, `mold_jobs` and `mold_graph`.
+GPUI, never an async runtime. How a graph is run (workers, executors, the consent
+gate, the run directory, provenance) is [`mold_session`](../session/CLAUDE.md), shared
+with the app so the two cannot drift; this crate adds the command line, the exit codes
+and the text on stdout/stderr. A session `Notice` is printed the moment it arrives:
+`Warning` as `mold: warning: …`, `Leaves` and `Note` as `mold: …`.
 
 ```sh
 cargo build --workspace            # builds `mold` and `mock-cofold`

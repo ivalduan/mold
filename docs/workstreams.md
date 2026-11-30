@@ -17,7 +17,7 @@ Each workstream runs in its own worktree on branch `ws/<name>` (`scripts/new-wor
 | WS-12 | `workers-py` | `workers/boltz2`, `workers/vina` | protocol; ADR-0005 | W3 (after mock works) | [below](#workers-py) |
 | WS-07 | `nodes` | `crates/nodes`, `docs/authoring-a-node.md` | node trait, `mol`, `chem`, `geom`, `jobs` | **in progress** — PRs #24, #34 merged (the spine cooks end to end; MSA Query) | [nodes/CLAUDE.md](../crates/nodes/CLAUDE.md) |
 | WS-10 | `ui-panels` | `crates/ui-panels` | ADR-0002 ✅; pose table; `Selection` | **in progress** — first PR merged (#16); real pose data available since `nodes` #24 | [ui-panels/CLAUDE.md](../crates/ui-panels/CLAUDE.md) |
-| WS-11 | `app` | `crates/app`, `CONTRIBUTING.md` (demo section) | all UI crates, `nodes`, `recipe` | W4 (ADR-0002/0003 ✅, but still wants the UI crates) | [app/CLAUDE.md](../crates/app/CLAUDE.md) |
+| WS-11 | `app` | `crates/app`, `crates/session` (shared with `cli`), `CONTRIBUTING.md` (demo section) | all UI crates, `nodes`, `recipe` | W4 (ADR-0002/0003 ✅, but still wants the UI crates) | [app/CLAUDE.md](../crates/app/CLAUDE.md) |
 
 ## Status (2026-11-30)
 How these are run in parallel: [orchestration.md](orchestration.md).
