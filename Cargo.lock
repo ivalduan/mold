@@ -4372,6 +4372,7 @@ name = "mold-app"
 version = "0.0.0"
 dependencies = [
  "gpui-kit",
+ "mold-cli",
  "mold-graph",
  "mold-jobs",
  "mold-mol",
