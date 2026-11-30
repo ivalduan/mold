@@ -52,6 +52,7 @@ Both numbers are asserted in `tests/protein_rule.rs` with `detect_covalent = fal
 - `MsaProvider` trait from the first commit. v0.1 implementation: public ColabFold MSA server, **serial, rate-limited, never fans out**; `.a3m` cached beside the recipe.
 - `.a3m` import is always available and makes no network call.
 - Before sending, the node states where the sequence is going; the recipe records which provider answered.
+- **The `mold-graph` blocker is gone** (optional input ports, `PortSpec::optional`): co-fold declares the port as `.optional_broadcast_input("msa", PortType::Msa)` and reads it with `ctx.opt_input::<Msa>("msa")?` — `None` means no MSA node is connected, and that absence is part of the item key, so connecting MSA Query later re-cooks co-fold and its dependants only. A graph without an MSA node still evaluates, and a recipe without the port is unchanged (an unconnected input is simply absent).
 
 ## Co-fold specifics
 Model version is a **worker manifest field** (pin open-weights Boltz-2; Boltz 2.1 is reportedly closed/API-only). Never bury the pin in code. `Processor::needs` reads the same manifest.
@@ -86,7 +87,7 @@ Model version is a **worker manifest field** (pin open-weights Boltz-2; Boltz 2.
 |---|---|
 | Prepare Receptor, Align to Reference, Join Metrics, Linked 3D + SAR | nothing missing — straight `geom`/polars work |
 | Prepare Ligands, SMILES in Load Ligands (`fixtures/egfr/ligands.smi`, 395 ligands) | `chem` (RDKit, ADR-0006) |
-| MSA Query | the `MsaProvider` trait, an HTTP client, and an **optional input port** in `mold-graph` (today every declared input must be connected, so the `Msa` port is not declared at all) |
+| MSA Query | the `MsaProvider` trait and an HTTP client. The optional input port in `mold-graph` is **done**: declare the `Msa` port with `optional_broadcast_input` (see MSA Query specifics above) |
 | `ContactConfig` as parameters on the Interaction Profiler | nothing — nine more `ParamSpec`s, left out to keep the first PR reviewable |
 | `GateConfig::volume` (the overlap grid) as parameters | nothing — a numerical detail of one check, not a knob |
 | Streaming partials without recopying | `collect_event` rebuilds the item's `PoseSet` per event (fine for `samples` ≈ 10, O(n²) for hundreds) |
