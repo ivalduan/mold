@@ -9,11 +9,14 @@
 //! ```
 //! Inputs: PDB / mmCIF structures and SDF files, all into one arena, one pose
 //! per structure or SDF record, in order.
+//! `--focus-ligand` aims at the ligands (with `--zoom`, a pocket close-up).
 //! Looks: `soft` (default), `full`, `figure`, `illustrative`, `simple`.
-//! Layers: `complex` (default: polymer sticks with carbons by chain, ligand
+//! Layers: `complex` (default: cartoon by chain, pocket side chains, ligand
 //! ball & stick), `shared` (the first pose as a shared receptor under every
 //! pose's ligand), `cartoon` (coloured by secondary structure, with the
-//! ligands), or everything as `spheres`, `ball` or `sticks`.
+//! ligands), `surface` (the polymer's molecular surface by chain),
+//! `pocket` (`complex` with a transparent pocket surface), `shared-pocket`
+//! (`shared` with it), or everything as `spheres`, `ball` or `sticks`.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -34,6 +37,8 @@ struct Args {
     yaw: f32,
     pitch: f32,
     zoom: f32,
+    /// Aim at the ligands' centre instead of the scene's.
+    focus_ligand: bool,
     out: PathBuf,
 }
 
@@ -48,6 +53,7 @@ fn parse() -> Result<Args, String> {
         yaw: 0.6,
         pitch: 0.35,
         zoom: 1.0,
+        focus_ligand: false,
         out: PathBuf::from("figure.png"),
     };
     while let Some(arg) = args.next() {
@@ -71,6 +77,9 @@ fn parse() -> Result<Args, String> {
                     "complex" => preset::complex(),
                     "shared" => preset::shared_receptor(PoseId(0)),
                     "cartoon" => preset::cartoon(),
+                    "surface" => preset::surface(),
+                    "pocket" => preset::pocket(),
+                    "shared-pocket" => preset::shared_pocket(PoseId(0)),
                     "spheres" => preset::whole(Representation::SpaceFilling),
                     "ball" => preset::whole(Representation::BallAndStick),
                     "sticks" => preset::whole(Representation::Sticks),
@@ -98,6 +107,7 @@ fn parse() -> Result<Args, String> {
                     .map_err(|e| e.to_string())?
                     .to_radians()
             }
+            "--focus-ligand" => parsed.focus_ligand = true,
             "--zoom" => parsed.zoom = value()?.parse().map_err(|_| "--zoom F")?,
             "--samples" => {
                 parsed.look.samples = value()?.parse().map_err(|_| "--samples N")?;
@@ -156,6 +166,16 @@ fn main() {
         width as f32 / height as f32,
     );
     camera.distance /= args.zoom.max(0.01);
+    if args.focus_ligand {
+        let classes = mold_render::classify(&arena);
+        let ligand: Vec<[f32; 3]> = (0..arena.atom_count())
+            .filter(|&a| classes[a] == mold_render::AtomClass::Ligand)
+            .map(|a| arena.positions()[a])
+            .collect();
+        if let Some(bounds) = mold_render::BoundingSphere::from_points(&ligand, 0.0) {
+            camera.target = bounds.center;
+        }
+    }
     let params = FrameParams {
         look: args.look,
         ..FrameParams::new(camera)

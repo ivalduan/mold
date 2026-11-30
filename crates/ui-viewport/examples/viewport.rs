@@ -56,10 +56,12 @@ mod app {
     type NamedPreset = (&'static str, fn() -> Vec<Layer>);
 
     /// The layer presets the toolbar offers.
-    const PRESETS: [NamedPreset; 6] = [
+    const PRESETS: [NamedPreset; 8] = [
         ("Complex", preset::complex),
         ("Shared receptor", || preset::shared_receptor(PoseId(0))),
         ("Cartoon", preset::cartoon),
+        ("Surface", preset::surface),
+        ("Pocket", preset::pocket),
         ("Spheres", || preset::whole(Representation::SpaceFilling)),
         ("Ball & stick", || {
             preset::whole(Representation::BallAndStick)
@@ -67,7 +69,7 @@ mod app {
         ("Sticks", || preset::whole(Representation::Sticks)),
     ];
     /// Index of the space-filling preset, which the pick self-test uses.
-    const SPHERES: usize = 3;
+    const SPHERES: usize = 5;
     use mold_ui_viewport::backend::{native_backend, wgpu_backends};
     use mold_ui_viewport::element::{Viewport, ViewportElement};
 

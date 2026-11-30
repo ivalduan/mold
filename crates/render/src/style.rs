@@ -16,17 +16,25 @@ pub enum Representation {
     /// ribbons, strands as arrows, the rest as a tube. Draws nothing for
     /// residues without a CA (ligands, water).
     Cartoon,
+    /// The solvent-excluded ("molecular") surface ([`crate::surface`]) of
+    /// the molecule each atom belongs to (a pose's polymer; each ligand and
+    /// ion on its own; water has none), drawn where it belongs to the
+    /// layer's atoms: a pocket's atoms draw the receptor's surface around
+    /// the pocket. [`Style::opacity`](crate::Style::opacity) below 1 makes it
+    /// transparent.
+    Surface,
 }
 
 /// Radius of a stick (and of the joints in [`Representation::Sticks`]), Å.
 pub const STICK_RADIUS: f32 = 0.15;
 
 impl Representation {
-    pub const ALL: [Representation; 4] = [
+    pub const ALL: [Representation; 5] = [
         Self::SpaceFilling,
         Self::BallAndStick,
         Self::Sticks,
         Self::Cartoon,
+        Self::Surface,
     ];
 
     /// The radii the shaders use: an atom's sphere radius is
@@ -49,7 +57,7 @@ impl Representation {
                 sphere_min: STICK_RADIUS,
                 stick_radius: STICK_RADIUS,
             },
-            Self::Cartoon => Radii {
+            Self::Cartoon | Self::Surface => Radii {
                 sphere_scale: 0.0,
                 sphere_min: 0.0,
                 stick_radius: 0.0,
@@ -64,7 +72,7 @@ impl Representation {
     }
 
     pub fn draws_spheres(self) -> bool {
-        self != Self::Cartoon
+        !matches!(self, Self::Cartoon | Self::Surface)
     }
 
     pub fn draws_sticks(self) -> bool {
@@ -75,12 +83,17 @@ impl Representation {
         self == Self::Cartoon
     }
 
+    pub fn draws_surface(self) -> bool {
+        self == Self::Surface
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::SpaceFilling => "Spheres",
             Self::BallAndStick => "Ball & stick",
             Self::Sticks => "Sticks",
             Self::Cartoon => "Cartoon",
+            Self::Surface => "Surface",
         }
     }
 }
@@ -208,6 +221,10 @@ pub const CHAIN_PALETTE: [u32; 8] = [
     0xc9a18f, // clay
     0x9fb0bf, // slate
 ];
+
+/// A pocket's transparent surface in the presets (sRGB): a cool near-white
+/// that reads as glass over any chain colour.
+pub const POCKET_SURFACE: u32 = 0xaebccb;
 
 /// Secondary structure (sRGB): helix, strand, coil.
 pub const SECONDARY_PALETTE: [u32; 3] = [0xd9607a, 0xf0c050, 0xd5d8dc];

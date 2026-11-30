@@ -9,8 +9,8 @@ use glam::{Mat3, Vec3};
 use mold_mol::Arena;
 use mold_render::hash::{DHash, dhash};
 use mold_render::{
-    FrameParams, Image, Layer, Look, OFFSCREEN_FORMAT, OcclusionQuality, OffscreenTarget,
-    OrbitCamera, Renderer, Representation, Scene, preset,
+    AtomSet, ColorScheme, FrameParams, Image, LIGAND_CARBON, Layer, Look, OFFSCREEN_FORMAT,
+    OcclusionQuality, OffscreenTarget, OrbitCamera, Renderer, Representation, Scene, Style, preset,
 };
 
 const WIDTH: u32 = 320;
@@ -110,6 +110,18 @@ const COMPLEX_GOLDEN: (DHash, f32) = (
         0x06a0000000000000,
     ]),
     9.02,
+);
+
+/// The surface preset ([`preset::surface`]) under `Look::simple()`: the
+/// polymer's molecular surface by chain.
+const SURFACE_GOLDEN: (DHash, f32) = (
+    DHash([
+        0x0000000000000038,
+        0x0018025804bc04b8,
+        0x0ad8047804980688,
+        0x06b0000000000000,
+    ]),
+    22.72,
 );
 
 fn look(name: &str) -> Look {
@@ -437,5 +449,133 @@ fn bond_orders_add_sticks_beside_double_bonds() {
     assert!(
         differing * 20 > covered,
         "bond orders change only {differing} of {covered} pixels"
+    );
+}
+
+/// The surface preset: the polymer's molecular surface, checked against its
+/// golden. It covers more than the polymer's space-filling atoms (the
+/// probe fills the crevices between them).
+#[test]
+fn the_surface_preset_matches_its_golden() {
+    let Some(gpu) = common::gpu_or_skip("the_surface_preset_matches_its_golden") else {
+        return;
+    };
+    let arena = common::reference_arena();
+    let surface = render_layers(&gpu, &arena, &preset::surface(), look("simple"), 0.0);
+    let mut failures = Vec::new();
+    let (golden, golden_coverage) = SURFACE_GOLDEN;
+    check("surface", &surface, golden, golden_coverage, &mut failures);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let spheres = render_layers(
+        &gpu,
+        &arena,
+        &[Layer::new(
+            AtomSet::Polymer,
+            Style::element(Representation::SpaceFilling),
+        )],
+        look("simple"),
+        0.0,
+    );
+    let (covered, by_spheres) = (coverage(&surface), coverage(&spheres));
+    eprintln!("surface covers {covered:.2}%, its atoms' spheres {by_spheres:.2}%");
+    assert!(covered > by_spheres, "{covered} vs {by_spheres}");
+}
+
+/// Mean red minus blue at the pixels where `mask` shows the ligand's amber
+/// carbons: how much of the ligand's warm colour comes through.
+fn warmth_at_ligand(image: &Image, mask: &Image) -> f32 {
+    let (mut sum, mut count) = (0.0, 0);
+    for (px, m) in image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(mask.rgba.as_chunks::<4>().0)
+    {
+        let [r, g, b] = [m[0] as f32, m[1] as f32, m[2] as f32];
+        if r > 90.0 && g > 0.45 * r && g < 0.8 * r && b < 0.6 * g {
+            sum += px[0] as f32 - px[2] as f32;
+            count += 1;
+        }
+    }
+    sum / count.max(1) as f32
+}
+
+/// A transparent surface shows what is inside it: the ligand, buried in
+/// the receptor's surface, is hidden by the opaque (neutral grey) surface
+/// and its warm colour comes through the transparent one; and the surface
+/// is drawn (the picture is not the ligand alone), with no pinholes to the
+/// background inside it.
+#[test]
+fn the_ligand_shows_through_a_transparent_surface() {
+    let Some(gpu) = common::gpu_or_skip("the_ligand_shows_through_a_transparent_surface") else {
+        return;
+    };
+    let arena = common::reference_arena();
+    let ligand = Layer::new(
+        AtomSet::Ligand,
+        Style::carbons(
+            Representation::BallAndStick,
+            ColorScheme::Uniform(LIGAND_CARBON),
+        ),
+    );
+    let surface = |opacity: f32| {
+        Layer::new(
+            AtomSet::Polymer,
+            Style::uniform(Representation::Surface, ColorScheme::Uniform(0xf0f0f0))
+                .with_opacity(opacity),
+        )
+    };
+    let mut renderer =
+        Renderer::with_occlusion(&gpu.device, OFFSCREEN_FORMAT, OcclusionQuality::low());
+    let mut scene =
+        Scene::with_layers(&gpu.device, &renderer, &arena, &[surface(1.0)]).expect("scene");
+    // The same view in all three: framed on the whole receptor.
+    let camera = OrbitCamera::framing(
+        scene.visible_bounds().expect("atoms"),
+        WIDTH as f32 / HEIGHT as f32,
+    );
+    let mut target = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT);
+    let mut render = |layers: &[Layer]| {
+        scene.set_layers(&gpu.device, &renderer, &arena, layers);
+        target.render(
+            &gpu.device,
+            &gpu.queue,
+            &mut renderer,
+            &mut scene,
+            &FrameParams {
+                look: look("simple"),
+                ..FrameParams::new(camera)
+            },
+        );
+        target.read_rgba(&gpu.device, &gpu.queue)
+    };
+    let alone = render(std::slice::from_ref(&ligand));
+    let opaque = render(&[surface(1.0), ligand.clone()]);
+    let transparent = render(&[surface(0.35), ligand.clone()]);
+    let surface_only = render(&[surface(0.35)]);
+    common::write_bmp(&transparent, "egfr-transparent-surface");
+    assert!(amber_pixels(&alone) > 40, "{}", amber_pixels(&alone));
+    let [opaque_warmth, transparent_warmth] =
+        [&opaque, &transparent].map(|image| warmth_at_ligand(image, &alone));
+    eprintln!(
+        "red − blue where the ligand is: under an opaque surface {opaque_warmth:.1},          a transparent one {transparent_warmth:.1}"
+    );
+    assert!(opaque_warmth.abs() < 8.0, "{opaque_warmth}");
+    assert!(transparent_warmth > 30.0, "{transparent_warmth}");
+    // Pinholes: background pixels inside the opaque surface's silhouette.
+    let background = opaque.pixel(0, 0);
+    let mut holes = 0;
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            if opaque.pixel(x, y) != background && surface_only.pixel(x, y) == background {
+                holes += 1;
+            }
+        }
+    }
+    eprintln!("{holes} pinholes");
+    assert!(
+        holes < 5,
+        "{holes} pixels see through the transparent surface to the background"
     );
 }

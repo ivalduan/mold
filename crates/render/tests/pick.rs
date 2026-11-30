@@ -521,3 +521,184 @@ fn cartoon_picks_its_residues_and_follows_moved_atoms() {
     assert!(same * 10 >= compared * 8, "{same} of {compared}");
     assert!(stayed * 5 < hits, "{stayed} of {hits} pixels did not move");
 }
+
+/// An opaque molecular surface: every pixel it draws picks a polymer atom,
+/// and the atom picked is one whose van der Waals sphere is within a probe's
+/// diameter of the surface there (the surface hugs the atoms). Moving the
+/// atoms moves the surface: each vertex follows its atom.
+#[test]
+fn a_surface_picks_its_atoms_and_follows_moved_atoms() {
+    let Some(gpu) = common::gpu_or_skip("a_surface_picks_its_atoms_and_follows_moved_atoms") else {
+        return;
+    };
+    let mut setup = Setup::new(gpu);
+    let arena = common::reference_arena();
+    let classes = classify(&arena);
+    let layers = [Layer::new(
+        AtomSet::Polymer,
+        Style::uniform(Representation::Surface, ColorScheme::Chain),
+    )];
+    let mut scene =
+        Scene::with_layers(&setup.gpu.device, &setup.renderer, &arena, &layers).expect("scene");
+    let mut camera = OrbitCamera {
+        orthographic: true,
+        ..OrbitCamera::default()
+    };
+    camera.fit(
+        scene.visible_bounds().unwrap(),
+        WIDTH as f32 / HEIGHT as f32,
+    );
+    let params = FrameParams::new(camera);
+    setup.render(&mut scene, &params);
+
+    let before = pick_grid(&setup, &scene, 4);
+    let hits: Vec<_> = before
+        .iter()
+        .filter_map(|&(pixel, hit)| hit.map(|h| (pixel, h)))
+        .collect();
+    assert!(hits.len() > 1500, "only {} surface pixels", hits.len());
+    let positions = arena.positions();
+    for &(pixel, hit) in &hits {
+        let atom = hit.atom as usize;
+        assert_eq!(classes[atom], AtomClass::Polymer, "{pixel:?}");
+        // The picked atom is under the pixel: the ray along the view passes
+        // within its radius and a probe's diameter.
+        let ray = camera.ray_through(
+            pixel.0 as f32 + 0.5,
+            pixel.1 as f32 + 0.5,
+            WIDTH as f32,
+            HEIGHT as f32,
+        );
+        let c = Vec3::from(positions[atom]);
+        let along = (c - ray.origin).dot(ray.dir);
+        let off_axis = (c - (ray.origin + ray.dir * along)).length();
+        assert!(
+            off_axis < 2.0 + 2.8,
+            "{pixel:?}: atom {atom} {off_axis} Å off the ray"
+        );
+    }
+
+    // Move every atom 6 Å along x: the picture moves by the projected shift.
+    let mut moved = arena.clone();
+    for p in moved.positions_mut() {
+        p[0] += 6.0;
+    }
+    scene.update_positions(&setup.gpu.queue, &moved);
+    setup.render(&mut scene, &params);
+    let origin = camera
+        .project(Vec3::ZERO, WIDTH as f32, HEIGHT as f32)
+        .unwrap();
+    let shift = camera
+        .project(Vec3::new(6.0, 0.0, 0.0), WIDTH as f32, HEIGHT as f32)
+        .unwrap()
+        - origin;
+    let (mut compared, mut same) = (0, 0);
+    for &((x, y), hit) in &hits {
+        let (sx, sy) = (x as f32 + 0.5 + shift.x, y as f32 + 0.5 + shift.y);
+        if sx < 0.0 || sy < 0.0 || sx >= WIDTH as f32 || sy >= HEIGHT as f32 {
+            continue;
+        }
+        compared += 1;
+        if setup.pick(&scene, sx, sy).map(|p| p.atom) == Some(hit.atom) {
+            same += 1;
+        }
+    }
+    eprintln!("surface after the move: {same} of {compared} pixels show the same atom");
+    assert!(compared > 1000, "{compared}");
+    assert!(same * 20 >= compared * 17, "{same} of {compared}");
+}
+
+/// A transparent surface is seen through, and clicks go through it too:
+/// over a cartoon, every pick is the cartoon's (a CA), while the same
+/// surface opaque is picked (its atoms are mostly not CAs).
+#[test]
+fn transparent_surfaces_are_not_picked() {
+    let Some(gpu) = common::gpu_or_skip("transparent_surfaces_are_not_picked") else {
+        return;
+    };
+    let mut setup = Setup::new(gpu);
+    let arena = common::reference_arena();
+    let names = arena.atom_names();
+    let layers = |opacity: f32| {
+        [
+            Layer::new(
+                AtomSet::Polymer,
+                Style::uniform(Representation::Cartoon, ColorScheme::Chain),
+            ),
+            Layer::new(
+                AtomSet::Polymer,
+                Style::uniform(Representation::Surface, ColorScheme::Chain).with_opacity(opacity),
+            ),
+        ]
+    };
+    let mut scene = Scene::with_layers(&setup.gpu.device, &setup.renderer, &arena, &layers(0.4))
+        .expect("scene");
+    let camera = OrbitCamera::framing(
+        scene.visible_bounds().unwrap(),
+        WIDTH as f32 / HEIGHT as f32,
+    );
+    let params = FrameParams::new(camera);
+    let ca_share = |setup: &mut Setup, scene: &mut Scene| {
+        setup.render(scene, &params);
+        let picks: Vec<_> = pick_grid(setup, scene, 6)
+            .into_iter()
+            .filter_map(|(_, hit)| hit)
+            .collect();
+        let ca = picks
+            .iter()
+            .filter(|p| names[p.atom as usize].as_str() == "CA")
+            .count();
+        (ca, picks.len())
+    };
+    let (ca, picked) = ca_share(&mut setup, &mut scene);
+    eprintln!("transparent: {ca} of {picked} picks are CAs");
+    assert!(picked > 200, "{picked}");
+    assert_eq!(ca, picked);
+    scene.set_layers(&setup.gpu.device, &setup.renderer, &arena, &layers(1.0));
+    let (ca, picked) = ca_share(&mut setup, &mut scene);
+    eprintln!("opaque: {ca} of {picked} picks are CAs");
+    assert!(ca * 4 < picked, "{ca} of {picked}");
+}
+
+/// A pocket surface is the receptor's surface on the atoms lining the
+/// pocket: every pick is one of them.
+#[test]
+fn a_pocket_surface_is_the_lining_patch() {
+    let Some(gpu) = common::gpu_or_skip("a_pocket_surface_is_the_lining_patch") else {
+        return;
+    };
+    let mut setup = Setup::new(gpu);
+    let arena = common::reference_arena();
+    let classes = classify(&arena);
+    let radius = 6.0;
+    let layers = [Layer::new(
+        AtomSet::PocketLining { radius },
+        Style::uniform(Representation::Surface, ColorScheme::Chain),
+    )];
+    let mut scene =
+        Scene::with_layers(&setup.gpu.device, &setup.renderer, &arena, &layers).expect("scene");
+    let camera = OrbitCamera::framing(
+        scene.visible_bounds().unwrap(),
+        WIDTH as f32 / HEIGHT as f32,
+    );
+    setup.render(&mut scene, &FrameParams::new(camera));
+    let positions = arena.positions();
+    let ligand: Vec<Vec3> = (0..arena.atom_count())
+        .filter(|&a| classes[a] == AtomClass::Ligand)
+        .map(|a| Vec3::from(positions[a]))
+        .collect();
+    let picks: Vec<_> = pick_grid(&setup, &scene, 3)
+        .into_iter()
+        .filter_map(|(_, hit)| hit)
+        .collect();
+    assert!(picks.len() > 300, "{}", picks.len());
+    for p in &picks {
+        let a = p.atom as usize;
+        assert_eq!(classes[a], AtomClass::Polymer);
+        let near = ligand
+            .iter()
+            .map(|l| l.distance(Vec3::from(positions[a])))
+            .fold(f32::MAX, f32::min);
+        assert!(near <= radius, "atom {a} is {near} Å from the ligand");
+    }
+}

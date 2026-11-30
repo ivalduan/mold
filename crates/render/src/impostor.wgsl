@@ -51,6 +51,8 @@ struct Layer {
     // x: sphere scale (of the vdW radius), y: minimum sphere radius,
     // z: stick radius.
     radii: vec4<f32>,
+    // x: opacity (surfaces only).
+    material: vec4<f32>,
 };
 @group(1) @binding(5) var<uniform> layer: Layer;
 

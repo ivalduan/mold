@@ -1,48 +1,15 @@
-// mold-render shading: the full-screen passes after the geometry pass.
+// mold-render shading: the full-screen pass after the geometry passes.
+// Compiled after `lighting.wgsl`, which holds how a point is lit.
 //
 // `light_fs` reads the G-buffer (depth, normal, albedo) and lights each
-// pixel: ambient light from the sky, occluded per direction by baked shadow
-// maps; a key light (optionally shadowed) and a fill light; Blinn-Phong
-// specular. It then tone-maps (Khronos PBR Neutral, which keeps base colours
-// faithful), draws silhouettes at depth jumps, fades the back of the scene
-// into the background, and blends the result into the accumulation buffer:
-// still views converge over jittered samples to an antialiased image.
+// pixel, draws silhouettes at depth jumps, fades the back of the scene into
+// the background, composites the transparent surfaces over it (weighted
+// blended order-independent transparency: their weighted colour sum and
+// the product of their transparencies), and blends the result into the
+// accumulation buffer: still views converge over jittered samples to an
+// antialiased image.
 //
 // `present.wgsl` then copies the accumulation buffer to the output.
-
-struct Shading {
-    inv_proj: mat4x4<f32>,
-    // View → world.
-    inv_view: mat4x4<f32>,
-    // World → key-light clip space.
-    key_matrix: mat4x4<f32>,
-    // View space, towards the light; w: intensity.
-    key_dir: vec4<f32>,
-    fill_dir: vec4<f32>,
-    // x: ambient, y: specular, z: shininess, w: occlusion exponent.
-    terms: vec4<f32>,
-    // x: occlusion directions baked, y: normal offset (Å), z: depth bias,
-    // w: flat (1 = colour × occlusion only).
-    occlusion: vec4<f32>,
-    // x: key shadows on, y: normal offset (Å), z: depth bias.
-    key_shadow: vec4<f32>,
-    // Linear RGB; w: fog strength.
-    background: vec4<f32>,
-    // x: fog start, y: fog end (view distance, Å); z: outline radius (px),
-    // w: outline depth jump (Å).
-    fog_outline: vec4<f32>,
-    // x, y: size; z: blend weight of this sample; w: 1 if orthographic.
-    viewport: vec4<f32>,
-    // x: accumulation sample (0: no jitter), y: occlusion penumbra radius (Å).
-    jitter: vec4<f32>,
-};
-
-struct Sky {
-    // World space, towards the sky.
-    dirs: array<vec4<f32>, 64>,
-    // World → the direction's shadow clip space.
-    matrices: array<mat4x4<f32>, 64>,
-};
 
 @group(0) @binding(0) var<uniform> shading: Shading;
 @group(0) @binding(1) var<uniform> sky: Sky;
@@ -53,6 +20,9 @@ struct Sky {
 @group(0) @binding(6) var sky_maps: texture_depth_2d_array;
 @group(0) @binding(7) var key_map: texture_depth_2d;
 @group(0) @binding(8) var shadow_sampler: sampler_comparison;
+// Transparent surfaces: Σ w·α·colour, Σ w·α; and Π (1 − α).
+@group(0) @binding(9) var transparent_sum: texture_2d<f32>;
+@group(0) @binding(10) var transparent_reveal: texture_2d<f32>;
 
 struct FullScreen {
     @builtin(position) clip: vec4<f32>,
@@ -86,134 +56,10 @@ fn view_distance(p: vec2<i32>) -> f32 {
     return -view_position(vec2<f32>(q) + 0.5, d).z;
 }
 
-fn shadow_uv(clip: vec4<f32>) -> vec2<f32> {
-    return vec2<f32>(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
-}
-
-// Cosine-weighted fraction of the sky that reaches `p`.
-// A hash of three integers to [0, 1)² (PCG).
-fn random2(a: u32, b: u32, c: u32) -> vec2<f32> {
-    var x = a * 747796405u + b * 2891336453u + c * 277803737u + 1u;
-    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
-    x = (x >> 22u) ^ x;
-    var y = x * 747796405u + 2891336453u;
-    y = ((y >> ((y >> 28u) + 4u)) ^ y) * 277803737u;
-    y = (y >> 22u) ^ y;
-    return vec2<f32>(f32(x >> 8u), f32(y >> 8u)) / 16777216.0;
-}
-
-// The fraction of the sky `p` (world space, normal `n`) sees. Each baked
-// direction stands for a cone of the sky, so after the first accumulation
-// sample every lookup moves by a random offset across its direction (up to
-// the penumbra radius, different per pixel, direction and sample): the
-// accumulated picture has soft shadow edges instead of 64 hard ones, which
-// flat surfaces (cartoon ribbons) would show as blotches.
-fn occlusion(p: vec3<f32>, n: vec3<f32>, px: vec2<i32>) -> f32 {
-    let count = u32(shading.occlusion.x);
-    let q = p + n * shading.occlusion.y;
-    let sample = u32(shading.jitter.x);
-    let radius = shading.jitter.y;
-    var lit = 0.0;
-    var total = 0.0;
-    for (var i = 0u; i < count; i++) {
-        let dir = sky.dirs[i].xyz;
-        let w = dot(n, dir);
-        if (w <= 0.0) {
-            continue;
-        }
-        var at = q;
-        if (sample > 0u) {
-            let r = random2(u32(px.x) + (u32(px.y) << 16u), sample, i);
-            let disk = sqrt(r.x) * radius * vec2<f32>(cos(r.y * 6.2831853), sin(r.y * 6.2831853));
-            var u = cross(dir, vec3<f32>(0.0, 1.0, 0.0));
-            if (length(u) < 1e-3) {
-                u = cross(dir, vec3<f32>(1.0, 0.0, 0.0));
-            }
-            u = normalize(u);
-            let v = cross(dir, u);
-            at = q + u * disk.x + v * disk.y;
-        }
-        let clip = sky.matrices[i] * vec4<f32>(at, 1.0);
-        let s = textureSampleCompareLevel(
-            sky_maps, shadow_sampler, shadow_uv(clip), i, clip.z + shading.occlusion.z,
-        );
-        lit += w * s;
-        total += w;
-    }
-    if (total <= 0.0) {
-        return 1.0;
-    }
-    return lit / total;
-}
-
-fn key_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
-    if (shading.key_shadow.x < 0.5) {
-        return 1.0;
-    }
-    let q = p + n * shading.key_shadow.y;
-    let clip = shading.key_matrix * vec4<f32>(q, 1.0);
-    return textureSampleCompareLevel(
-        key_map, shadow_sampler, shadow_uv(clip), clip.z + shading.key_shadow.z,
-    );
-}
-
-// Khronos PBR Neutral: identity below ~0.76, smooth compression above.
-fn tone_map(color_in: vec3<f32>) -> vec3<f32> {
-    let start = 0.8 - 0.04;
-    let desaturation = 0.15;
-    var color = color_in;
-    let x = min(color.r, min(color.g, color.b));
-    var offset = 0.04;
-    if (x < 0.08) {
-        offset = x - 6.25 * x * x;
-    }
-    color -= offset;
-    let peak = max(color.r, max(color.g, color.b));
-    if (peak < start) {
-        return color;
-    }
-    let d = 1.0 - start;
-    let new_peak = 1.0 - d * d / (peak + d - start);
-    color *= new_peak / peak;
-    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
-    return mix(color, vec3<f32>(new_peak), g);
-}
-
 fn shade(px: vec2<i32>, position: vec3<f32>) -> vec3<f32> {
     let n = normalize(textureLoad(normal_tex, px, 0).xyz);
     let albedo = textureLoad(albedo_tex, px, 0).rgb;
-    let world = (shading.inv_view * vec4<f32>(position, 1.0)).xyz;
-    let world_n = normalize((shading.inv_view * vec4<f32>(n, 0.0)).xyz);
-
-    var ao = 1.0;
-    if (shading.occlusion.x > 0.0) {
-        ao = pow(occlusion(world, world_n, px), shading.terms.w);
-    }
-    var v = vec3<f32>(0.0, 0.0, 1.0);
-    if (shading.viewport.w < 0.5) {
-        v = -normalize(position);
-    }
-    let key = shading.key_dir.xyz;
-    let n_dot_l = max(dot(n, key), 0.0);
-    var shadow = 1.0;
-    if (n_dot_l > 0.0) {
-        shadow = key_visibility(world, world_n);
-    }
-    let diffuse = shading.key_dir.w * n_dot_l * shadow
-        + shading.fill_dir.w * max(dot(n, shading.fill_dir.xyz), 0.0);
-    let h = normalize(key + v);
-    var specular = 0.0;
-    if (n_dot_l > 0.0) {
-        specular = shading.terms.y * pow(max(dot(n, h), 0.0), shading.terms.z) * shadow;
-    }
-    let lit = albedo * (shading.terms.x * ao + diffuse) + vec3<f32>(specular * (0.5 + 0.5 * ao));
-    let flat_lit = albedo * shading.terms.x * ao;
-    return tone_map(mix(lit, flat_lit, shading.occlusion.w));
-}
-
-fn fog_amount(distance: f32) -> f32 {
-    return shading.background.w
-        * smoothstep(shading.fog_outline.x, shading.fog_outline.y, distance);
+    return shade_point(n, albedo, position, px);
 }
 
 @fragment
@@ -260,6 +106,16 @@ fn light_fs(in: FullScreen) -> @location(0) vec4<f32> {
     if (edge > 0.0) {
         let outline = mix(vec3<f32>(0.0), background, fog_amount(edge_distance));
         color = mix(color, outline, edge);
+    }
+
+    // Transparent surfaces in front of it, already lit.
+    if (shading.frame.x > 0.5) {
+        let reveal = textureLoad(transparent_reveal, px, 0).r;
+        if (reveal < 1.0) {
+            let sum = textureLoad(transparent_sum, px, 0);
+            let average = sum.rgb / max(sum.a, 1e-5);
+            color = color * reveal + average * (1.0 - reveal);
+        }
     }
 
     let weight = shading.viewport.z;
