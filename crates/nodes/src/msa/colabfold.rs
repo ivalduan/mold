@@ -204,7 +204,7 @@ impl ColabFoldServer {
                     .send(body.as_str()),
                 endpoint,
             )?;
-            http_ok(status, &text, endpoint, &url)?;
+            http_ok(status, &text, &url)?;
             let ticket = Ticket::parse(&text, &url)?;
             if ticket.status != Status::RateLimited {
                 return Ok(ticket);
@@ -230,9 +230,8 @@ impl ColabFoldServer {
         request: &MsaRequest<'_>,
     ) -> Result<Ticket, MsaError> {
         request.cancel.check()?;
-        let endpoint = url;
-        let (status, text) = send(agent.get(url).call(), endpoint)?;
-        http_ok(status, &text, endpoint, url)?;
+        let (status, text) = send(agent.get(url).call(), url)?;
+        http_ok(status, &text, url)?;
         Ticket::parse(&text, url)
     }
 
@@ -286,7 +285,7 @@ fn send(
 
 /// A non-2xx answer, told apart so the message is actionable: 429 is the one worth
 /// retrying later, 5xx is the service's problem, anything else is ours.
-fn http_ok(status: u16, body: &str, endpoint: &str, url: &str) -> Result<(), MsaError> {
+fn http_ok(status: u16, body: &str, url: &str) -> Result<(), MsaError> {
     if (200..300).contains(&status) {
         return Ok(());
     }
@@ -297,7 +296,6 @@ fn http_ok(status: u16, body: &str, endpoint: &str, url: &str) -> Result<(), Msa
             super::a3m::ID
         ))
     } else {
-        let _ = endpoint;
         MsaError::Service(what)
     })
 }
@@ -691,17 +689,17 @@ mod tests {
 
     #[test]
     fn an_http_failure_separates_rate_limiting_from_everything_else() {
-        assert!(http_ok(200, "", "e", "u").is_ok());
+        assert!(http_ok(200, "", "u").is_ok());
         assert!(matches!(
-            http_ok(429, "slow down", "e", "u"),
+            http_ok(429, "slow down", "u"),
             Err(MsaError::RateLimited(_))
         ));
-        let m = http_ok(503, "<html>down</html>", "e", "u")
+        let m = http_ok(503, "<html>down</html>", "u")
             .expect_err("5xx")
             .to_string();
         assert!(m.contains("HTTP 503") && m.contains("down"), "{m}");
         assert!(
-            http_ok(404, "", "e", "u")
+            http_ok(404, "", "u")
                 .expect_err("404")
                 .to_string()
                 .contains("(no body)")

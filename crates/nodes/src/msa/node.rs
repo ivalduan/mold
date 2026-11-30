@@ -158,6 +158,7 @@ impl Processor for MsaQuery {
 
         // 1. The `.a3m` beside the recipe. A hit means no request, so it is checked
         //    before the consent gate: a cached alignment sends nothing either.
+        let verify_query = ctx.params.bool("verify_query")?;
         let cached = self
             .cache_file(provider.as_ref(), ctx.params, &hash)
             .filter(|_| provider.cacheable(ctx.params));
@@ -165,6 +166,12 @@ impl Processor for MsaQuery {
             .as_deref()
             .and_then(|path| read_cached(path, provider.id(), sequence))
         {
+            // Checked here too, not only after a fetch: the file is derived data in a
+            // directory a user can edit, and a wrong alignment must not slip in
+            // through the cheap path.
+            if verify_query {
+                verify(&msa, sequence)?;
+            }
             return outputs(msa, true, ctx.params, provider.as_ref());
         }
 
@@ -182,7 +189,7 @@ impl Processor for MsaQuery {
         }
 
         let msa = provider.fetch(&request).map_err(NodeError::from)?;
-        if ctx.params.bool("verify_query")? {
+        if verify_query {
             verify(&msa, sequence)?;
         }
         if let Some(path) = cached.as_deref() {

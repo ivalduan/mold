@@ -665,6 +665,40 @@ fn a_cached_alignment_is_served_without_permission() {
     assert_eq!(double.count(), 2, "no further request");
 }
 
+/// The `.a3m` cache is a directory a user can open and edit, so the query check runs
+/// on the cheap path too: a hand-edited entry cannot slip a wrong alignment in.
+#[test]
+fn an_edited_cache_entry_is_checked_like_a_fresh_answer() {
+    let served = archive(&fixture_a3m());
+    let double = Double::new(Arc::new(move |_, n| match n {
+        0 => Reply::json(r#"{"id":"T1","status":"COMPLETE"}"#),
+        _ => Reply::bytes(served.clone()),
+    }));
+    let tmp = common::TempDir::new("msa-net-edited");
+    let cache_dir = tmp.path().join(".mold-msa");
+    let reg = registry(true, Some(&cache_dir));
+    let g = graph(&reg, &double.endpoint());
+    cook(&reg, &g, Arc::new(MemoryCache::new()));
+    let files = cached_files(&cache_dir);
+    assert_eq!(files.len(), 1, "{files:?}");
+
+    std::fs::write(
+        &files[0],
+        ">someone else
+MKVLAA
+",
+    )
+    .expect("edit the cache entry");
+    let requests = double.count();
+    let e = failure(&cook(&reg, &g, Arc::new(MemoryCache::new())));
+    assert!(e.contains("6 residues") && e.contains("297"), "{e}");
+    assert_eq!(
+        double.count(),
+        requests,
+        "it failed on the cache, not on a query"
+    );
+}
+
 // ---- The provider is in the cache key -----------------------------------------------
 
 /// A different provider, or the same provider against a different database, is a
