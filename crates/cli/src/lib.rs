@@ -30,9 +30,9 @@ use std::sync::Arc;
 use mold_graph::{CookOptions, Graph, ItemGraph, ItemState, NodeId, Registry, WorkItem};
 use mold_jobs::{Executors, ProfileSources, Profiles, Target};
 use mold_recipe::Recipe;
-use mold_session::{ErrorKind, Host, Notice, RunOptions, display};
+use mold_session::{ErrorKind, Host, Notice, RunOptions, display, envs};
 
-pub use args::{CheckArgs, Command, RunArgs, cli, parse};
+pub use args::{CheckArgs, Command, RunArgs, WorkersAction, WorkersArgs, cli, parse};
 pub use mold_session::{CACHE_DIR, MSA_CACHE_DIR, WORKERS_VAR};
 pub use out::{Written, terminal_nodes, write_outputs};
 
@@ -127,6 +127,7 @@ pub fn run(cmd: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
     let r = match cmd {
         Command::Run(a) => cook(a, out, err),
         Command::Check(a) => check(a, out, err),
+        Command::Workers(a) => workers(a, out, err),
     };
     match r {
         Ok(exit) => exit,
@@ -250,6 +251,11 @@ fn check(a: &CheckArgs, out: &mut dyn Write, err: &mut dyn Write) -> R<Exit> {
             d.node, d.provider, d.endpoint
         );
     }
+    // What `run` would refuse on this machine until it is installed (ADR-0015).
+    let missing = host.missing_environments(graph, &registry, None);
+    if let Some(e) = mold_session::missing_environments_error(&missing) {
+        let _ = writeln!(err, "mold: {e}");
+    }
     let unbound = graph.unbound_inputs(&registry);
     for (node, input) in &unbound {
         let _ = writeln!(err, "mold: input `{node}.{input}` is not connected");
@@ -262,12 +268,96 @@ fn check(a: &CheckArgs, out: &mut dyn Write, err: &mut dyn Write) -> R<Exit> {
         plural(graph.nodes.len(), "node"),
         out::terminal_nodes(graph).len(),
     );
-    Ok(if unbound.is_empty() {
-        Exit::Ok
-    } else {
+    Ok(if !unbound.is_empty() {
         // Saving a half-wired graph is legal; cooking it is not.
         Exit::Recipe
+    } else if !missing.is_empty() {
+        Exit::Config
+    } else {
+        Exit::Ok
     })
+}
+
+// ---- workers ------------------------------------------------------------------------
+
+fn workers(a: &WorkersArgs, out: &mut dyn Write, err: &mut dyn Write) -> R<Exit> {
+    let workers = mold_session::load_workers(a.workers.as_deref())?;
+    match &a.action {
+        WorkersAction::List => {
+            for name in workers.names() {
+                let m = workers.get(name).expect("listed");
+                let state = match (&m.environment, workers.env_dir(m)) {
+                    (mold_jobs::Environment::Uv { .. }, Some(dir)) => {
+                        if dir.join(mold_jobs::ENV_MARKER_FILE).is_file() {
+                            format!(": installed at {}", display(&dir))
+                        } else {
+                            format!(": not installed (`mold workers sync {name}`)")
+                        }
+                    }
+                    (mold_jobs::Environment::Uv { .. }, None) => format!(
+                        ": not installed, and no environment directory (set ${})",
+                        mold_session::envs::ENVS_VAR
+                    ),
+                    _ => String::new(),
+                };
+                let _ = writeln!(out, "{name}: {}{state}", envs::describe(m));
+            }
+            Ok(Exit::Ok)
+        }
+        WorkersAction::Sync { names, offline } => {
+            // Every name is checked before anything is downloaded.
+            let names: Vec<String> = if names.is_empty() {
+                workers
+                    .missing_environments()
+                    .into_iter()
+                    .map(|m| m.worker)
+                    .collect()
+            } else {
+                names.clone()
+            };
+            let mut plans = Vec::new();
+            for name in &names {
+                plans.push(envs::plan(&workers, name)?);
+            }
+            let todo: Vec<envs::Install> = plans
+                .into_iter()
+                .filter_map(|p| match p {
+                    envs::Plan::Install(i) => Some(i),
+                    envs::Plan::Installed(dir) => {
+                        let _ = writeln!(err, "mold: already installed: {}", display(&dir));
+                        None
+                    }
+                })
+                .collect();
+            if todo.is_empty() {
+                let _ = writeln!(err, "mold: nothing to install");
+                return Ok(Exit::Ok);
+            }
+            let uv = envs::find_uv()?;
+            let mut failed = false;
+            for i in &todo {
+                let _ = writeln!(
+                    err,
+                    "mold: installing worker `{}` into {} (this {})",
+                    i.worker,
+                    display(&i.dir),
+                    envs::WHAT_IT_DOWNLOADS,
+                );
+                match i.run(&uv, *offline, &mut |line| {
+                    let _ = writeln!(err, "  {line}");
+                }) {
+                    Ok(()) => {
+                        let _ = writeln!(out, "{}: installed at {}", i.worker, display(&i.dir));
+                    }
+                    Err(e) => {
+                        failed = true;
+                        let _ = writeln!(err, "mold: worker `{}`: install failed: {e}", i.worker);
+                    }
+                }
+            }
+            Ok(if failed { Exit::Failed } else { Exit::Ok })
+        }
+    }
 }
 
 // ---- loading ------------------------------------------------------------------------

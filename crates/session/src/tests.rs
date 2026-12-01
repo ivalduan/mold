@@ -168,6 +168,82 @@ fn an_unknown_worker_is_a_warning_not_an_error() {
     assert!(warnings[0].contains("no manifests found"), "{warnings:?}");
 }
 
+/// ADR-0015 §4: a run whose worker has no installed environment is refused before
+/// anything is created, naming the node, the worker and the install command; and
+/// targets that leave that node out are not refused for it.
+#[test]
+fn a_missing_uv_environment_refuses_the_run_and_names_the_install() {
+    let root = std::env::temp_dir().join(format!("mold-session-uv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("workers").join("pychem");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(mold_jobs::MANIFEST_FILE),
+        "name = \"pychem\"\nexecutable = \"python -m x\"\nenvironment = \"uv\"\n\
+         needs_gpu = false\nmodel = \"rdkit\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join(mold_jobs::UV_PROJECT_FILE), "[project]\n").unwrap();
+    std::fs::write(dir.join(mold_jobs::UV_LOCK_FILE), "version = 1\n").unwrap();
+    let workers = Arc::new(
+        Workers::load_dir(&root.join("workers"))
+            .unwrap()
+            .with_env_root(root.join("envs")),
+    );
+    let h = Host::new(workers.clone(), NodeEnv::new().msa_providers());
+
+    let mut graph = Graph::new();
+    graph.nodes.insert(
+        NodeId::new("receptor"),
+        NodeData::new(mold_nodes::kinds::LOAD_STRUCTURE),
+    );
+    let mut node = NodeData::new(mold_nodes::kinds::COFOLD);
+    node.params
+        .0
+        .insert("worker".into(), ParamValue::Str("pychem".into()));
+    graph.nodes.insert(NodeId::new("prep"), node);
+
+    let run_dir = root.join("run");
+    let opts = RunOptions {
+        run_dir: Some(run_dir.clone()),
+        ..RunOptions::default()
+    };
+    let mut notices = Vec::new();
+    let fail = prepare(&h, &graph, &opts, &mut |n| notices.push(n)).expect_err("refused");
+    assert_eq!(fail.kind, ErrorKind::Config);
+    for want in [
+        "node `prep` (worker `pychem`)",
+        "not installed",
+        "mold workers sync pychem",
+        "no structure or sequence data is sent",
+        "Nothing was run",
+    ] {
+        assert!(
+            fail.message.contains(want),
+            "{:?} should mention {want:?}",
+            fail.message
+        );
+    }
+    assert!(!run_dir.exists(), "the run directory was not created");
+
+    // Narrowed away from that node, the run is not refused for it.
+    assert_eq!(
+        h.missing_environments(
+            &graph,
+            &h.registry(),
+            reachable(&graph, &[NodeId::new("receptor")]).as_ref()
+        ),
+        []
+    );
+
+    // Installed (as the installer leaves it), nothing is missing.
+    let env = workers.env_dir(workers.get("pychem").unwrap()).unwrap();
+    std::fs::create_dir_all(&env).unwrap();
+    std::fs::write(env.join(mold_jobs::ENV_MARKER_FILE), "").unwrap();
+    assert_eq!(h.missing_environments(&graph, &h.registry(), None), []);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn the_msa_cache_sits_beside_the_recipe() {
     assert_eq!(

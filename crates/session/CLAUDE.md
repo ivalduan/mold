@@ -18,6 +18,8 @@ Everything between "here is a graph" and "the engine is cooking it":
 | `Run::cook` | cook the targets; `EngineError` mapped to whose fault it is |
 | `provenance` | what answered, per node, for writing the recipe back |
 | `default_run_dir`, `msa_cache_dir`, `effective`, `reachable`, `consent`, `remote_announcements`, `set_slots`, `cache_event` | the small decisions, public so each host can test against them |
+| `envs` ([ADR-0015](../../adr/0015-python-workers.md)) | `uv` worker environments: the root (`$MOLD_ENVS`, else `mold_jobs::default_env_root`, set on the `Workers` by `load_workers`), finding `uv` (`$MOLD_UV`, beside the executable, `PATH`), `plan` (is it a `uv` worker, is it installed) and `Install::run` (`uv sync --frozen --no-dev --managed-python` in place, marker last, one install per directory, a failure leaves nothing). `WHAT_IT_DOWNLOADS` is the one sentence every host shows before an install |
+| `Host::missing_environments`, `missing_environments_error` | the nodes whose `uv` worker is not installed; `prepare` refuses such a run (`Config`), naming the nodes and `mold workers sync <workers>` |
 
 What it does **not** own: the command line, exit codes and text on stdout/stderr
 (`mold-cli`), and windows, dialogs and badges (`mold-app`).
@@ -35,6 +37,11 @@ What it does **not** own: the command line, exit codes and text on stdout/stderr
   run directory or a profile is touched. The CLI sets it from `--allow-network`; the
   app sets it only after asking the user, using `Host::network_destinations` to say
   what would be sent (ADR-0014).
+- **A run never installs anything** (ADR-0015 §4). `prepare` refuses a graph whose
+  reachable nodes use a `uv` worker that is not installed, before the run directory is
+  touched. Installing is a separate act the user starts: `mold workers sync` on the
+  command line, a question in the app. Both go through `envs`, so they install the same
+  way.
 - **The caller's graph is never modified.** `Run::graph` is the effective graph (with
   executor keys resolved); save the caller's.
 - An unsaved graph (`RunOptions::recipe == None`) needs an explicit `run_dir` and gets
@@ -44,7 +51,14 @@ What it does **not** own: the command line, exit codes and text on stdout/stderr
 - `src/tests.rs`: the consent refusal and announcement, `prepare` refusing before it
   touches anything, an unsaved graph without a run directory, targets narrowing what
   counts as leaving, worker warnings, remote announcements, `--jobs`, the effective
-  graph, run-dir and MSA-cache locations, error locations.
+  graph, run-dir and MSA-cache locations, error locations; a missing `uv` environment
+  refusing the run before anything is created, and targets narrowing it away.
+- `src/envs.rs`: what `plan` refuses, the `uv sync` command line, the marker written
+  only after a successful sync, a failure leaving no directory, an interrupted install
+  wiped, two installs of one directory refused. **One real install** where `uv` and a
+  cached Python exist (this dev box): a dependency-free worker installed `--offline`,
+  whose Python runs from its own directory. Elsewhere, CI included, it prints why it
+  skipped.
 - End to end through `mold-cli`'s `tests/` (replay, every exit code, the MSA consent
   gate against a local listener). At extraction (2026-11-30) `mold run` and `mold check`
   stdout, stderr, exit codes and artefacts were compared byte for byte before and after,

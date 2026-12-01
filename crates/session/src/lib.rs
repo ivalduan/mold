@@ -14,6 +14,8 @@
 //! It never prints, never exits and has no opinion on exit codes: errors carry an
 //! [`ErrorKind`] the CLI maps to one. No GPUI, no async runtime.
 
+pub mod envs;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -201,6 +203,58 @@ impl Host {
             .filter(|d| nodes.is_none_or(|r| r.contains(&d.node)))
             .collect()
     }
+
+    /// The nodes among `nodes` (all of them for `None`) whose worker has a `uv`
+    /// environment that is not installed here, as (node, worker). Such a run is
+    /// refused before cooking ([`prepare`]); nothing installs it but the user
+    /// (ADR-0015 §4).
+    pub fn missing_environments(
+        &self,
+        graph: &Graph,
+        registry: &Registry,
+        nodes: Option<&BTreeSet<NodeId>>,
+    ) -> Vec<(NodeId, String)> {
+        let missing: BTreeSet<String> = self
+            .workers
+            .missing_environments()
+            .into_iter()
+            .map(|m| m.worker)
+            .collect();
+        graph
+            .nodes
+            .iter()
+            .filter(|(id, _)| nodes.is_none_or(|r| r.contains(*id)))
+            .filter_map(|(id, node)| {
+                let w = worker_param(registry, node)?;
+                missing.contains(&w).then(|| (id.clone(), w))
+            })
+            .collect()
+    }
+}
+
+/// The refusal for a run whose workers' environments are not installed: which nodes,
+/// which workers, and the command that installs them. `None` when nothing is missing.
+pub fn missing_environments_error(missing: &[(NodeId, String)]) -> Option<Error> {
+    if missing.is_empty() {
+        return None;
+    }
+    let nodes: Vec<String> = missing
+        .iter()
+        .map(|(n, w)| format!("node `{n}` (worker `{w}`)"))
+        .collect();
+    let workers: BTreeSet<&str> = missing.iter().map(|(_, w)| w.as_str()).collect();
+    let workers: Vec<&str> = workers.into_iter().collect();
+    Some(Error::new(
+        ErrorKind::Config,
+        format!(
+            "{} {} a Python environment that is not installed on this machine. \
+             Install it with `mold workers sync {}` (it {}). Nothing was run.",
+            nodes.join(", "),
+            if missing.len() == 1 { "needs" } else { "need" },
+            workers.join(" "),
+            envs::WHAT_IT_DOWNLOADS,
+        ),
+    ))
 }
 
 /// The text of the file at `path`, with a message that names it.
@@ -233,7 +287,11 @@ pub fn load_workers(explicit: Option<&Path>) -> Result<Arc<Workers>, Error> {
         // node needs a worker.
         None => Workers::new(),
     };
-    Ok(Arc::new(workers.with_search_path(search_path())))
+    let workers = workers.with_search_path(search_path());
+    Ok(Arc::new(match envs::env_root() {
+        Some(root) => workers.with_env_root(root),
+        None => workers,
+    }))
 }
 
 /// `$MOLD_WORKERS`, else the nearest `workers/` directory at or above the executable.
@@ -557,6 +615,13 @@ pub fn prepare(
     // sequence is going. Targets narrow it, because a node that will not cook sends
     // nothing.
     let reaching = reachable(&graph, &opts.targets);
+    // A worker whose environment is not installed would fail every item it gets;
+    // refuse now and name the install, which is the user's to start (ADR-0015 §4).
+    if let Some(e) =
+        missing_environments_error(&host.missing_environments(&graph, &registry, reaching.as_ref()))
+    {
+        return Err(e);
+    }
     let destinations = host.network_destinations(&graph, &registry, reaching.as_ref());
     for n in consent(&destinations, opts.allow_network)? {
         notices(n);
