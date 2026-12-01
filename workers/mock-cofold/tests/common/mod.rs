@@ -66,6 +66,44 @@ pub fn workers() -> Arc<Workers> {
     )
 }
 
+/// A `uv` worker named `mock-uv` under `root/workers` (a manifest, a `pyproject.toml`
+/// and a `uv.lock`; no Python needed, since nothing here runs uv), with environments
+/// under `root/envs`. The freshly built mock is on the search path too, so a test can
+/// show that a `uv` worker never runs it from there. Returns the workers and the
+/// directory the environment belongs in.
+pub fn uv_workers(root: &Path) -> (Arc<Workers>, PathBuf) {
+    let dir = root.join("workers").join("mock-uv");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("manifest.toml"),
+        "name = \"mock-uv\"\nexecutable = \"mock-cofold\"\nenvironment = \"uv\"\n\
+         needs_gpu = false\nmodel = \"fixture-replay\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname = \"mock-uv\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("uv.lock"), "version = 1\n").unwrap();
+    let workers = Workers::load_dir(&root.join("workers"))
+        .unwrap()
+        .with_search_path([bin_dir()])
+        .with_env_root(root.join("envs"));
+    let env = workers.env_dir(workers.get("mock-uv").unwrap()).unwrap();
+    (Arc::new(workers), env)
+}
+
+/// Install `mock-uv`'s environment the way an installer leaves one: the mock in its
+/// scripts directory, then the marker file last.
+pub fn install_uv_env(env: &Path) {
+    let scripts = mold_jobs::env_scripts_dir(env);
+    std::fs::create_dir_all(&scripts).unwrap();
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_mock-cofold"));
+    std::fs::copy(&exe, scripts.join(exe.file_name().unwrap())).unwrap();
+    std::fs::write(env.join(mold_jobs::ENV_MARKER_FILE), "home = none\n").unwrap();
+}
+
 /// A unique directory under the system temp dir, removed on drop.
 pub struct TempDir(pub PathBuf);
 

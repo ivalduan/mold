@@ -33,7 +33,10 @@ use mold_graph::{Engine, Executor, Graph};
 
 pub use error::ConfigError;
 pub use local::LocalExecutor;
-pub use manifest::{Environment, MANIFEST_FILE, Manifest, Workers};
+pub use manifest::{
+    ENV_MARKER_FILE, Environment, MANIFEST_FILE, Manifest, MissingEnvironment, UV_LOCK_FILE,
+    UV_PROJECT_FILE, Workers, default_env_root, env_scripts_dir, lock_hash,
+};
 pub use process::pid_alive;
 pub use profile::{
     DEFAULT_CONNECT_TIMEOUT_S, DEFAULT_RUN_ROOT, LOCAL, Origin, Profile, ProfileSources, Profiles,

@@ -40,10 +40,12 @@ pub(crate) const STARTUP_LIMIT: Duration = Duration::from_secs(60);
 
 /// What to start: a program and its arguments. The working directory is always the
 /// run directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Launch {
     pub program: OsString,
     pub args: Vec<OsString>,
+    /// Variables set for the process, over the inherited environment.
+    pub env: Vec<(OsString, OsString)>,
 }
 
 /// How the executor steers one run.
@@ -101,6 +103,7 @@ pub(crate) fn run(
     let mut command = Command::new(&launch.program);
     command
         .args(&launch.args)
+        .envs(launch.env.iter().map(|(k, v)| (k, v)))
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

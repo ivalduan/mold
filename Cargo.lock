@@ -4435,6 +4435,7 @@ dependencies = [
 name = "mold-jobs"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "libc",
  "mold-graph",
  "serde",

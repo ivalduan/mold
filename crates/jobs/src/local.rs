@@ -8,13 +8,13 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mold_graph::{CommandJob, EventSink, Job, NodeError};
 
 use crate::error::ConfigError;
-use crate::manifest::Workers;
+use crate::manifest::{Environment, Workers, env_scripts_dir};
 use crate::profile::{Profile, Target, Wsl};
 use crate::runner::{self, Launch};
 use crate::sched::{Flavour, RunSpec, Scheduler, command_executor, manifest_for};
@@ -121,18 +121,53 @@ impl Local {
         let worker = &cmd.worker;
         let m = manifest_for(&self.workers, job, worker)?;
         let argv = m.argv();
+        let uv = matches!(m.environment, Environment::Uv { .. });
         if let Some(wsl) = &self.wsl {
+            if uv {
+                // The environment is installed for this machine's OS; the distro
+                // cannot run it (ADR-0015 §8).
+                return Err(NodeError::msg(format!(
+                    "worker `{worker}` uses a uv environment, which runs on this machine only, not through WSL (ADR-0015)"
+                )));
+            }
             let (program, args) = wsl_command(wsl, &cmd.run_dir, &argv)
                 .map_err(|e| NodeError::msg(format!("worker `{worker}` via WSL: {e}")))?;
-            return Ok(Launch { program, args });
+            return Ok(Launch {
+                program,
+                args,
+                ..Launch::default()
+            });
         }
-        let program = self
-            .workers
-            .resolve_program(&argv[0], m)
-            .map_err(|e| NodeError::msg(format!("worker `{worker}`: {e}")))?;
+        let args = argv[1..].iter().map(OsString::from).collect();
+        let err = |e: String| NodeError::msg(format!("worker `{worker}`: {e}"));
+        if uv {
+            let (program, env) = self.workers.resolve_uv_program(&argv[0], m).map_err(err)?;
+            return Ok(Launch {
+                program: program.into_os_string(),
+                args,
+                env: activate(&env),
+            });
+        }
+        let program = self.workers.resolve_program(&argv[0], m).map_err(err)?;
         Ok(Launch {
             program: program.into_os_string(),
-            args: argv[1..].iter().map(OsString::from).collect(),
+            args,
+            ..Launch::default()
         })
     }
+}
+
+/// What activating a virtual environment does: `VIRTUAL_ENV`, and its scripts
+/// directory first on `PATH`, so whatever the worker starts finds the environment's
+/// tools before any other.
+fn activate(env: &Path) -> Vec<(OsString, OsString)> {
+    let mut path = vec![env_scripts_dir(env)];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let mut vars = vec![(OsString::from("VIRTUAL_ENV"), env.as_os_str().to_owned())];
+    if let Ok(joined) = std::env::join_paths(path) {
+        vars.push(("PATH".into(), joined));
+    }
+    vars
 }

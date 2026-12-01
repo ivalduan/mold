@@ -1,16 +1,21 @@
-//! Worker manifests (`workers/<name>/manifest.toml`): validated, never installed or
-//! repaired. A manifest says what a worker is and how to launch it; the environment
-//! it names must already exist on the target.
+//! Worker manifests (`workers/<name>/manifest.toml`): validated. A manifest says what
+//! a worker is and how to launch it.
 //!
 //! ```toml
 //! name = "boltz2"
 //! executable = "python -m mold_worker_boltz2"  # argv; "double quotes" group words
-//! environment = "conda:mold-boltz2"            # "none" | "conda:<env name>"
+//! environment = "conda:mold-boltz2"            # "none" | "conda:<env name>" | "uv"
 //! needs_gpu = true
 //! model = "boltz-2"
 //! model_version = "2.0.3"                      # optional, pinned deliberately
 //! license = "MIT"                              # optional
 //! ```
+//!
+//! `"none"` and `"conda:<env>"` environments are declared only: Mold never creates or
+//! repairs them. A `"uv"` environment (ADR-0015) is a locked uv project in the
+//! worker's directory (`pyproject.toml` + `uv.lock`) that **Mold** installs, into
+//! `<environment root>/<lock hash>`; this module names and checks that directory and
+//! launches from it, and installing it is the session's job.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -24,13 +29,62 @@ use crate::error::ConfigError;
 /// The file name inside a worker's directory.
 pub const MANIFEST_FILE: &str = "manifest.toml";
 
-/// Where a worker's executable runs. Declared only: Mold never creates or repairs it.
+/// A `uv` worker's project file, beside its manifest.
+pub const UV_PROJECT_FILE: &str = "pyproject.toml";
+
+/// A `uv` worker's lock file, beside its manifest. Its hash names the environment.
+pub const UV_LOCK_FILE: &str = "uv.lock";
+
+/// The file that marks an installed environment: every virtual environment has one,
+/// and an installer writes the environment elsewhere and renames it into place, so a
+/// directory with this file is complete.
+pub const ENV_MARKER_FILE: &str = "pyvenv.cfg";
+
+/// Where a worker's executable runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Environment {
     /// The executable runs as is.
     None,
     /// Inside a conda environment: launched as `conda run --no-capture-output -n <env> …`.
+    /// Declared only: Mold never creates or repairs it.
     Conda(String),
+    /// A locked uv project in the worker's directory, installed by Mold into
+    /// `<environment root>/<lock>` and launched from that environment (ADR-0015).
+    Uv {
+        /// 64 hex digits: BLAKE3 of `uv.lock` with CRLF read as LF, so a checkout's
+        /// line endings never name a different environment. Same lock, same
+        /// environment, on every machine.
+        lock: String,
+    },
+}
+
+impl Environment {
+    /// The environment's identity for a worker node's fingerprint (ADR-0015 §5): a
+    /// `uv` worker's results change when its lock does. Empty for other kinds, whose
+    /// contents Mold cannot see.
+    pub fn identity(&self) -> &str {
+        match self {
+            Self::Uv { lock } => lock,
+            Self::None | Self::Conda(_) => "",
+        }
+    }
+}
+
+/// BLAKE3 of a lock file's text with every CRLF read as LF, as 64 hex digits.
+pub fn lock_hash(bytes: &[u8]) -> String {
+    let mut h = blake3::Hasher::new();
+    let mut rest = bytes;
+    while let Some(i) = rest.windows(2).position(|w| w == b"\r\n") {
+        h.update(&rest[..i]);
+        rest = &rest[i + 1..];
+    }
+    h.update(rest);
+    h.finalize().to_hex().to_string()
+}
+
+/// The directory a virtual environment keeps its executables in.
+pub fn env_scripts_dir(env: &Path) -> PathBuf {
+    env.join(if cfg!(windows) { "Scripts" } else { "bin" })
 }
 
 /// A validated worker manifest.
@@ -62,7 +116,8 @@ struct Raw {
 }
 
 impl Manifest {
-    /// Parse and validate a manifest's text. `dir` is the worker's directory.
+    /// Parse and validate a manifest's text. `dir` is the worker's directory; a `uv`
+    /// manifest reads its `pyproject.toml` and `uv.lock` from there.
     pub fn parse(text: &str, dir: &Path) -> Result<Self, String> {
         let raw: Raw = toml::from_str(text).map_err(|e| e.to_string().trim().to_string())?;
         if !valid_name(&raw.name) {
@@ -77,13 +132,14 @@ impl Manifest {
         }
         let environment = match raw.environment.as_str() {
             "none" => Environment::None,
+            "uv" => uv_environment(dir)?,
             e => match e.strip_prefix("conda:") {
                 Some(env) if !env.trim().is_empty() && !env.contains(char::is_whitespace) => {
                     Environment::Conda(env.to_string())
                 }
                 _ => {
                     return Err(format!(
-                        "`environment` {e:?} is not one of \"none\" or \"conda:<env name>\""
+                        "`environment` {e:?} is not one of \"none\", \"conda:<env name>\" or \"uv\""
                     ));
                 }
             },
@@ -129,10 +185,12 @@ impl Manifest {
         }
     }
 
-    /// The full argv: the environment's prefix, then `executable`.
+    /// The full argv: the environment's prefix, then `executable`. A `uv` worker has
+    /// no prefix: its program is looked up in its environment (see
+    /// [`Workers::env_dir`]), so it needs neither `uv` nor activation to run.
     pub fn argv(&self) -> Vec<String> {
         let mut argv = match &self.environment {
-            Environment::None => Vec::new(),
+            Environment::None | Environment::Uv { .. } => Vec::new(),
             Environment::Conda(env) => ["conda", "run", "--no-capture-output", "-n", env]
                 .map(String::from)
                 .to_vec(),
@@ -140,6 +198,32 @@ impl Manifest {
         argv.extend(self.executable.iter().cloned());
         argv
     }
+}
+
+/// A `uv` worker's environment: both project files must be beside the manifest.
+fn uv_environment(dir: &Path) -> Result<Environment, String> {
+    for file in [UV_PROJECT_FILE, UV_LOCK_FILE] {
+        if !dir.join(file).is_file() {
+            return Err(format!(
+                "`environment` \"uv\" needs `{file}` beside the manifest, in {}",
+                dir.display()
+            ));
+        }
+    }
+    let lock = std::fs::read(dir.join(UV_LOCK_FILE))
+        .map_err(|e| format!("cannot read `{UV_LOCK_FILE}`: {e}"))?;
+    Ok(Environment::Uv {
+        lock: lock_hash(&lock),
+    })
+}
+
+/// A `uv` worker whose environment is not installed on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingEnvironment {
+    /// The worker's name.
+    pub worker: String,
+    /// Where the environment belongs; `None` when no environment root is set.
+    pub dir: Option<PathBuf>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -186,11 +270,102 @@ pub(crate) fn split_words(s: &str) -> Result<Vec<String>, String> {
 pub struct Workers {
     manifests: BTreeMap<String, Manifest>,
     search_path: Vec<PathBuf>,
+    env_root: Option<PathBuf>,
+}
+
+/// Where Mold keeps `uv` worker environments on this machine, one directory per lock
+/// hash: `%LOCALAPPDATA%\Mold\envs` on Windows, `$XDG_DATA_HOME/mold/envs` (else
+/// `~/.local/share/mold/envs`) elsewhere. `None` if the variables it needs are unset.
+pub fn default_env_root() -> Option<PathBuf> {
+    let var = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        var("LOCALAPPDATA").map(|d| d.join("Mold").join("envs"))
+    } else {
+        var("XDG_DATA_HOME")
+            .or_else(|| var("HOME").map(|h| h.join(".local").join("share")))
+            .map(|d| d.join("mold").join("envs"))
+    }
 }
 
 impl Workers {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Where `uv` worker environments live ([`default_env_root`] in the app and CLI).
+    /// Without one, every `uv` worker counts as not installed.
+    pub fn with_env_root(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.env_root = Some(dir.into());
+        self
+    }
+
+    /// Where `m`'s environment belongs: `<environment root>/<lock hash>`. `None` for a
+    /// worker that is not `uv`, or when no environment root is set.
+    pub fn env_dir(&self, m: &Manifest) -> Option<PathBuf> {
+        match &m.environment {
+            Environment::Uv { lock } => self.env_root.as_ref().map(|r| r.join(lock)),
+            Environment::None | Environment::Conda(_) => None,
+        }
+    }
+
+    /// The `uv` workers whose environment is not installed here, by name. For a run to
+    /// refuse before cooking and name what to install (ADR-0015 §4).
+    pub fn missing_environments(&self) -> Vec<MissingEnvironment> {
+        self.manifests
+            .values()
+            .filter(|m| matches!(m.environment, Environment::Uv { .. }))
+            .filter_map(|m| {
+                let dir = self.env_dir(m);
+                let installed = dir
+                    .as_ref()
+                    .is_some_and(|d| d.join(ENV_MARKER_FILE).is_file());
+                (!installed).then(|| MissingEnvironment {
+                    worker: m.name.clone(),
+                    dir,
+                })
+            })
+            .collect()
+    }
+
+    /// The installed environment of a `uv` worker and its program, found **only** in
+    /// that environment's scripts directory (a bare name), or relative to the manifest
+    /// (a path): never on `PATH`, where another Python would answer silently.
+    pub(crate) fn resolve_uv_program(
+        &self,
+        program: &str,
+        m: &Manifest,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        let missing = |why: String| {
+            format!(
+                "its uv environment is not installed ({why}); install it with `mold workers sync {}` (ADR-0015)",
+                m.name
+            )
+        };
+        let env = self
+            .env_dir(m)
+            .ok_or_else(|| missing("no environment directory is set on this machine".into()))?;
+        if !env.join(ENV_MARKER_FILE).is_file() {
+            return Err(missing(format!("expected at {}", env.display())));
+        }
+        let p = Path::new(program);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else if p.components().count() > 1 {
+            m.dir.join(p)
+        } else {
+            env_scripts_dir(&env).join(p)
+        };
+        let found = executable_in(&full).ok_or_else(|| {
+            format!(
+                "executable `{program}` is not in its uv environment ({})",
+                full.display()
+            )
+        })?;
+        Ok((found, env))
     }
 
     /// Load every `<dir>/<name>/manifest.toml`. Any invalid manifest (or one whose
@@ -392,6 +567,116 @@ model = "fixture-replay"
             assert!(e.contains(want), "{e:?} should mention {want:?}");
         }
         Manifest::parse(MOCK, dir).unwrap();
+    }
+
+    /// A worker directory under the temp dir holding `files`, removed on drop.
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new(tag: &str, files: &[(&str, &[u8])]) -> Self {
+            let d = std::env::temp_dir().join(format!(
+                "mold-jobs-uv-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            for (name, bytes) in files {
+                std::fs::write(d.join(name), bytes).unwrap();
+            }
+            Self(d)
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const UV: &str = r#"
+name = "chem"
+executable = "python -m mold_worker_chem"
+environment = "uv"
+needs_gpu = false
+model = "rdkit"
+"#;
+    const LOCK: &[u8] = b"version = 1\n[[package]]\nname = \"rdkit\"\n";
+
+    #[test]
+    fn a_uv_manifest_is_named_by_its_lock_whatever_the_line_endings() {
+        let lf = Dir::new("lf", &[(UV_PROJECT_FILE, b""), (UV_LOCK_FILE, LOCK)]);
+        let crlf_lock = String::from_utf8(LOCK.to_vec())
+            .unwrap()
+            .replace('\n', "\r\n");
+        let crlf = Dir::new(
+            "crlf",
+            &[(UV_PROJECT_FILE, b""), (UV_LOCK_FILE, crlf_lock.as_bytes())],
+        );
+        let a = Manifest::parse(UV, &lf.0).unwrap();
+        let b = Manifest::parse(UV, &crlf.0).unwrap();
+        let want = blake3::hash(LOCK).to_hex().to_string();
+        assert_eq!(a.environment, Environment::Uv { lock: want.clone() });
+        assert_eq!(
+            b.environment, a.environment,
+            "CRLF names the same environment"
+        );
+        assert_eq!(a.environment.identity(), want);
+        assert_eq!(Environment::None.identity(), "");
+        // No prefix: the program is found in the installed environment.
+        assert_eq!(a.argv(), ["python", "-m", "mold_worker_chem"]);
+        // A lone CR is content, not a line ending.
+        assert_ne!(lock_hash(b"a\rb"), lock_hash(b"a\nb"));
+        assert_eq!(lock_hash(b"a\r\n\r\nb"), lock_hash(b"a\n\nb"));
+    }
+
+    #[test]
+    fn a_uv_manifest_needs_both_project_files() {
+        for (missing, files) in [
+            (UV_LOCK_FILE, [(UV_PROJECT_FILE, b"" as &[u8])]),
+            (UV_PROJECT_FILE, [(UV_LOCK_FILE, LOCK)]),
+        ] {
+            let d = Dir::new(missing, &files);
+            let e = Manifest::parse(UV, &d.0).unwrap_err();
+            assert!(e.contains(missing) && e.contains("uv"), "{e}");
+        }
+        for bad in ["\"uv:x\"", "\"UV\""] {
+            let e = Manifest::parse(&UV.replace("\"uv\"", bad), Path::new("w")).unwrap_err();
+            assert!(e.contains("\"uv\""), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_uv_environment_counts_as_installed_only_with_its_marker() {
+        let d = Dir::new("installed", &[(UV_PROJECT_FILE, b""), (UV_LOCK_FILE, LOCK)]);
+        let mut w = Workers::new();
+        w.insert(Manifest::parse(UV, &d.0).unwrap()).unwrap();
+        w.insert(Manifest::parse(MOCK, &d.0).unwrap()).unwrap();
+        // No root: missing, and nowhere to put it.
+        assert_eq!(
+            w.missing_environments(),
+            [MissingEnvironment {
+                worker: "chem".into(),
+                dir: None
+            }]
+        );
+        let root = d.0.join("envs");
+        let w = w.with_env_root(&root);
+        let m = w.get("chem").unwrap();
+        let env = root.join(m.environment.identity());
+        assert_eq!(w.env_dir(m), Some(env.clone()));
+        assert_eq!(w.env_dir(w.get("mock-cofold").unwrap()), None);
+        // A directory alone is an interrupted install, not an environment.
+        std::fs::create_dir_all(env_scripts_dir(&env)).unwrap();
+        assert_eq!(w.missing_environments()[0].dir, Some(env.clone()));
+        let e = w.resolve_uv_program("python", m).unwrap_err();
+        assert!(
+            e.contains("not installed") && e.contains("mold workers sync chem"),
+            "{e}"
+        );
+        std::fs::write(env.join(ENV_MARKER_FILE), "").unwrap();
+        assert!(w.missing_environments().is_empty());
+        // Installed, but the program is not in it: never fall back to PATH.
+        let e = w.resolve_uv_program("python", m).unwrap_err();
+        assert!(e.contains("not in its uv environment"), "{e}");
     }
 
     #[test]

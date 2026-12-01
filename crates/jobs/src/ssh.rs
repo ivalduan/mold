@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use mold_graph::{CommandJob, EventSink, Job, NodeError};
 
 use crate::error::ConfigError;
-use crate::manifest::Workers;
+use crate::manifest::{Environment, Workers};
 use crate::process::{ProcessTree, describe_exit};
 use crate::profile::{Profile, SshTarget, Target};
 use crate::runner::{self, Launch};
@@ -178,6 +178,14 @@ impl Flavour for Ssh {
             ToolError::Failed(m) => fail(m),
         };
         let m = manifest_for(&self.workers, r.job, worker)?;
+        if matches!(m.environment, Environment::Uv { .. }) {
+            // Installing an environment on a host is Mold installing software on
+            // someone else's machine: not in v0.1 (ADR-0015 §8). Refused before any
+            // staging, so nothing leaves this machine.
+            return Err(fail(
+                "uses a uv environment, which runs on this machine only in v0.1 (ADR-0015)".into(),
+            ));
+        }
         // The remote side resolves the executable on its own PATH: this machine's
         // search path says nothing about the host.
         let argv = m.argv();
@@ -447,6 +455,7 @@ impl Ssh {
         Launch {
             program: t.ssh[0].clone().into(),
             args,
+            ..Launch::default()
         }
     }
 
@@ -469,6 +478,7 @@ impl Ssh {
         Launch {
             program: t.scp[0].clone().into(),
             args,
+            ..Launch::default()
         }
     }
 
