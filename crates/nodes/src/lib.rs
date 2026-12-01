@@ -25,6 +25,7 @@
 mod codec;
 mod cofold;
 mod data;
+pub mod files;
 mod load_ligands;
 mod load_structure;
 mod msa;
@@ -33,6 +34,7 @@ mod profiler;
 mod protein;
 mod seq;
 pub mod table;
+mod worker_node;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,6 +56,7 @@ pub use pose_gate::PoseGate;
 pub use profiler::InteractionProfiler;
 pub use protein::ProteinRule;
 pub use seq::sequence;
+pub use worker_node::WorkerNode;
 
 /// The `kind` string of every node in this build: what a recipe names.
 pub mod kinds {
@@ -64,14 +67,20 @@ pub mod kinds {
     pub use crate::pose_gate::KIND as POSE_GATE;
     pub use crate::profiler::KIND as INTERACTION_PROFILER;
 
-    /// Every kind, for a palette or a test.
-    pub const ALL: [&str; 6] = [
+    /// A partitioner: every ligand of its input in one item, so a worker node after it
+    /// takes the whole set in one run (ADR-0015 §7).
+    pub const GATHER_LIGANDS: &str = "gather_ligands";
+
+    /// Every built-in kind, for a palette or a test. Kinds declared by workers'
+    /// manifests come on top, from the machine's workers.
+    pub const ALL: [&str; 7] = [
         LOAD_STRUCTURE,
         LOAD_LIGANDS,
         MSA_QUERY,
         COFOLD,
         POSE_GATE,
         INTERACTION_PROFILER,
+        GATHER_LIGANDS,
     ];
 }
 
@@ -165,9 +174,56 @@ impl NodeEnv {
             .and_then(|r| r.processor(cofold))
             .and_then(|r| r.processor(PoseGate))
             .and_then(|r| r.processor(InteractionProfiler))
+            .and_then(|r| {
+                r.partitioner(mold_graph::WaitForAll::new(
+                    kinds::GATHER_LIGANDS,
+                    PortType::LigandSet,
+                ))
+            })
             .expect("the node specs of this crate are valid");
+        // The node kinds this machine's workers declare (ADR-0015 §6). One that
+        // clashes with a built-in kind, or that graph refuses, is left out here and
+        // reported by `check_workers`, which a host runs when it loads the workers.
+        if let Some(w) = &self.workers {
+            for (m, decl) in w.declared_nodes() {
+                if r.spec(&decl.kind).is_none() {
+                    let _ = r.processor(WorkerNode::new(m, decl));
+                }
+            }
+        }
         r
     }
+}
+
+/// What is wrong with the node kinds `workers` declare, as this build sees them: a
+/// kind a built-in node already has, or a spec graph refuses. Empty when all is well.
+/// A host runs it when it loads the workers, so a bad manifest fails before any
+/// recipe is read (`mold_jobs` already refuses a kind two workers declare).
+pub fn check_workers(workers: &Workers) -> Vec<String> {
+    let builtin = registry();
+    let mut problems = Vec::new();
+    for (m, decl) in workers.declared_nodes() {
+        if builtin.spec(&decl.kind).is_some() {
+            problems.push(format!(
+                "worker `{}` declares node kind `{}`, which is built into Mold",
+                m.name, decl.kind
+            ));
+            continue;
+        }
+        if let Err(e) = Registry::new().processor(WorkerNode::new(m, decl)) {
+            problems.push(format!(
+                "worker `{}`, node kind `{}`: {e}",
+                m.name, decl.kind
+            ));
+        }
+    }
+    problems
+}
+
+/// The worker a node of `kind` runs through when the kind is declared by a worker's
+/// manifest; `None` for built-in kinds.
+pub fn declared_worker<'a>(workers: &'a Workers, kind: &str) -> Option<&'a str> {
+    workers.node(kind).map(|(m, _)| m.name.as_str())
 }
 
 /// Every node kind of this build, with nothing a host must configure: no worker
