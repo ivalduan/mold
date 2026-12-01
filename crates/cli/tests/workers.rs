@@ -34,7 +34,9 @@ fn setup(root: &Path) -> (PathBuf, PathBuf) {
     std::fs::write(py.join("uv.lock"), "version = 1\n").unwrap();
     let env = root
         .join("envs")
-        .join(mold_jobs::lock_hash(b"version = 1\n"));
+        .join(mold_jobs::env_dir_name(&mold_jobs::lock_hash(
+            b"version = 1\n",
+        )));
     (workers, env)
 }
 

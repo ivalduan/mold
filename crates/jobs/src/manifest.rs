@@ -14,7 +14,7 @@
 //! `"none"` and `"conda:<env>"` environments are declared only: Mold never creates or
 //! repairs them. A `"uv"` environment (ADR-0015) is a locked uv project in the
 //! worker's directory (`pyproject.toml` + `uv.lock`) that **Mold** installs, into
-//! `<environment root>/<lock hash>`; this module names and checks that directory and
+//! `<environment root>/<16 hex of the lock hash>`; this module names and checks that directory and
 //! launches from it, and installing it is the session's job.
 
 use std::collections::BTreeMap;
@@ -84,6 +84,17 @@ pub fn lock_hash(bytes: &[u8]) -> String {
     }
     h.update(rest);
     h.finalize().to_hex().to_string()
+}
+
+/// How many hex digits of the lock hash name an environment's directory: 64 bits, so two
+/// locks never meet in practice, and 48 characters shorter than the whole hash. On
+/// Windows the difference matters: RDKit's deepest file is 109 characters below the
+/// environment, and a DLL path past 260 characters does not load.
+pub const ENV_DIR_HEX: usize = 16;
+
+/// The directory name of the environment a lock hash names (see [`ENV_DIR_HEX`]).
+pub fn env_dir_name(lock: &str) -> &str {
+    &lock[..ENV_DIR_HEX.min(lock.len())]
 }
 
 /// The directory a virtual environment keeps its executables in.
@@ -321,11 +332,11 @@ impl Workers {
         self
     }
 
-    /// Where `m`'s environment belongs: `<environment root>/<lock hash>`. `None` for a
+    /// Where `m`'s environment belongs: `<environment root>/<first 16 hex of the lock hash>`. `None` for a
     /// worker that is not `uv`, or when no environment root is set.
     pub fn env_dir(&self, m: &Manifest) -> Option<PathBuf> {
         match &m.environment {
-            Environment::Uv { lock } => self.env_root.as_ref().map(|r| r.join(lock)),
+            Environment::Uv { lock } => self.env_root.as_ref().map(|r| r.join(env_dir_name(lock))),
             Environment::None | Environment::Conda(_) => None,
         }
     }
@@ -556,7 +567,16 @@ model = "fixture-replay"
         let w = Workers::load_dir(&dir).unwrap();
         assert_eq!(
             w.names().collect::<Vec<_>>(),
-            ["boltz2", "mock-cofold", "vina"]
+            ["boltz2", "mock-cofold", "rdkit", "vina"]
+        );
+        // The first worker whose nodes are declared, not written in Rust (ADR-0015).
+        let rdkit = w.get("rdkit").unwrap();
+        assert!(matches!(rdkit.environment, Environment::Uv { .. }));
+        assert_eq!(
+            w.declared_nodes()
+                .map(|(m, d)| (m.name.as_str(), d.kind.as_str()))
+                .collect::<Vec<_>>(),
+            [("rdkit", "smiles_to_ligands"), ("rdkit", "prepare_ligands")]
         );
         let boltz = w.get("boltz2").unwrap();
         assert_eq!(boltz.environment, Environment::Conda("mold-boltz2".into()));
@@ -702,7 +722,7 @@ model = "rdkit"
         let root = d.0.join("envs");
         let w = w.with_env_root(&root);
         let m = w.get("chem").unwrap();
-        let env = root.join(m.environment.identity());
+        let env = root.join(&m.environment.identity()[..ENV_DIR_HEX]);
         assert_eq!(w.env_dir(m), Some(env.clone()));
         assert_eq!(w.env_dir(w.get("mock-cofold").unwrap()), None);
         // A directory alone is an interrupted install, not an environment.

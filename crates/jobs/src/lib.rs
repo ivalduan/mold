@@ -35,8 +35,9 @@ use mold_graph::{Engine, Executor, Graph};
 pub use error::ConfigError;
 pub use local::LocalExecutor;
 pub use manifest::{
-    ENV_MARKER_FILE, Environment, MANIFEST_FILE, Manifest, MissingEnvironment, UV_LOCK_FILE,
-    UV_PROJECT_FILE, Workers, default_env_root, env_scripts_dir, lock_hash,
+    ENV_DIR_HEX, ENV_MARKER_FILE, Environment, MANIFEST_FILE, Manifest, MissingEnvironment,
+    UV_LOCK_FILE, UV_PROJECT_FILE, Workers, default_env_root, env_dir_name, env_scripts_dir,
+    lock_hash,
 };
 pub use node_decl::{DeclaredMode, NodeDecl, PortDecl, file_extension, valid_kind};
 pub use process::pid_alive;

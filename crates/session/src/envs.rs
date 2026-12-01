@@ -3,7 +3,7 @@
 //! install the same way.
 //!
 //! An install is `uv sync --frozen --no-dev --managed-python --project <worker dir>`
-//! with `UV_PROJECT_ENVIRONMENT=<env root>/<lock hash>`, built **in place**, then
+//! with `UV_PROJECT_ENVIRONMENT=<env root>/<16 hex of the lock hash>`, built **in place**, then
 //! [`ENV_MARKER_FILE`] written last (docs/worker-protocol.md, "`uv` environments").
 //! It downloads a Python and the locked packages from wherever uv is configured to
 //! (pypi.org and GitHub by default, a mirror through uv's own `UV_INDEX_URL`); it
@@ -479,7 +479,7 @@ mod tests {
             .unwrap();
         let prefix = String::from_utf8_lossy(&out.stdout);
         assert!(
-            Path::new(prefix.trim()).ends_with(&i.lock),
+            Path::new(prefix.trim()).ends_with(mold_jobs::env_dir_name(&i.lock)),
             "the environment runs from its own directory: {prefix}"
         );
     }
