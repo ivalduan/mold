@@ -164,7 +164,7 @@ pub fn with_extension(path: PathBuf) -> PathBuf {
     }
 }
 
-fn write_atomically(path: &Path, text: &str) -> Result<(), Error> {
+pub(crate) fn write_atomically(path: &Path, text: &str) -> Result<(), Error> {
     let fail = |e: std::io::Error| {
         Error::new(
             ErrorKind::Io,

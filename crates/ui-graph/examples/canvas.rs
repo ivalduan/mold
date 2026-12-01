@@ -37,7 +37,7 @@ mod app {
         Processor, Registry, Value, WorkItem,
     };
     use mold_ui_graph::canvas::{GraphDoc, NodeMetrics, NodeView, metrics};
-    use mold_ui_graph::view::{EditSink, GraphCanvas, NodeRenderer};
+    use mold_ui_graph::view::{EditSink, GraphCanvas, NodeRenderer, Palette};
 
     /// A fake node kind: a spec, a delay per cooked item, unit payloads.
     struct Fake {
@@ -160,9 +160,10 @@ mod app {
             node: &NodeView,
             edits: &EditSink,
             _: &mut Window,
-            _: &mut App,
+            cx: &mut App,
         ) -> AnyElement {
             let z = node.zoom;
+            let pal = Palette::current(cx);
             let value = node
                 .params
                 .iter()
@@ -203,12 +204,12 @@ mod app {
                 .items_center()
                 .gap(px(6.0 * z))
                 .text_size(px(11.0 * z))
-                .text_color(rgb(0xe6e9ef))
-                .child(div().text_color(rgb(0x9aa3b2)).child("max_clashes"))
+                .text_color(rgb(pal.text))
+                .child(div().text_color(rgb(pal.muted)).child("max_clashes"))
                 .child(step("-", -1))
                 .child(value.to_string())
                 .child(step("+", 1))
-                .child(div().text_color(rgb(0x9aa3b2)).child(if value > 5 {
+                .child(div().text_color(rgb(pal.muted)).child(if value > 5 {
                     "(will fail)"
                 } else {
                     ""
@@ -451,6 +452,9 @@ mod app {
     pub fn run() {
         application().run(|cx: &mut App| {
             gpui_kit::init(cx);
+            // The canvas follows GPUI Kit's theme; this example's own chrome is dark.
+            gpui_kit::base::Theme::global_mut(cx).appearance =
+                gpui_kit::base::ThemeAppearance::Dark;
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

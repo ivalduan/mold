@@ -16,6 +16,7 @@
 mod actions;
 mod chrome;
 mod self_test;
+mod theme;
 mod viewport;
 mod workspace;
 
@@ -56,32 +57,37 @@ impl Args {
 
 /// Open the main window and run until it closes.
 pub fn run(args: Args) {
-    application().run(move |cx: &mut App| {
-        gpui_kit::init(cx);
-        actions::install(cx);
-        let bounds = Bounds::centered(None, size(px(1600.), px(960.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Mold".into()),
+    // GPUI Kit's component icons (menu check marks, chevrons): without them they draw blank.
+    application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            let (settings, settings_path) = theme::load(args.self_test);
+            theme::apply(settings.theme, None, cx);
+            actions::install(cx, settings.theme);
+            let bounds = Bounds::centered(None, size(px(1600.), px(960.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Mold".into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(900.), px(600.))),
                 ..Default::default()
-            }),
-            window_min_size: Some(size(px(900.), px(600.))),
-            ..Default::default()
-        };
-        let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-            Workspace::new(args, window, cx)
-        });
-        if let Err(error) = opened {
-            eprintln!("mold-app: failed to open the window: {error:#}");
-            std::process::exit(2);
-        }
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
+            };
+            let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+                Workspace::new(args, settings, settings_path, window, cx)
+            });
+            if let Err(error) = opened {
+                eprintln!("mold-app: failed to open the window: {error:#}");
+                std::process::exit(2);
             }
-        })
-        .detach();
-        cx.activate(true);
-    });
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
 }

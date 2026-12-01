@@ -30,7 +30,7 @@ Headless, in `tests/acceptance.rs` (run on every OS):
 
 ## Layout of the crate
 - `src/canvas/` — GPUI-free, builds everywhere: `CanvasState` (view state + gesture state machine), `layout` (`&Graph` + `&Registry` → `CanvasModel` in screen px), `GraphDoc` (`Editor` + `EvalStates`), `EvalStates`/`EvalState`, geometry.
-- `src/view/` — GPUI view, `cfg(windows)` like `ui-viewport`: `GraphCanvas`, `NodeRenderer`, `DefaultNodeRenderer`, `EditSink`. The only base-specific code besides `src/vendor/`.
+- `src/view/` — GPUI view, `cfg(windows)` like `ui-viewport`: `GraphCanvas`, `NodeRenderer`, `DefaultNodeRenderer`, `EditSink`, `Palette`. The only base-specific code besides `src/vendor/`.
 - `src/vendor/gpui_flow/` — vendored MIT source; every change after the unmodified commit is its own commit.
 - `examples/canvas.rs` — five fake kinds, custom renderer, background evaluation through `Engine::cook_with` + `Observer`.
 
@@ -45,6 +45,7 @@ Headless, in `tests/acceptance.rs` (run on every OS):
 - **Node kinds are generic**: ports and params come from `NodeSpec`; bodies go through `Renderers<dyn NodeRenderer>` keyed by kind with `DefaultNodeRenderer` as fallback. `NodeRenderer: NodeMetrics`, and `NodeMetrics::body_height` is GPUI-free, so layout and hit-testing are testable headless.
 - **Interactive node bodies** must `cx.stop_propagation()` on mouse-down, or the press also grabs the node (the canvas does its own hit-testing on the root element).
 - **Viewport overlap (ADR-0003)**: the canvas paints no popups. If it is ever placed over the 3D viewport, wrap it in `deferred(..)`.
+- **Colours follow GPUI Kit's theme**: `view::Palette` has a dark and a light table (surfaces on GPUI Kit's neutral scale, so the canvas matches the panels around it; port, badge and accept/refuse colours keep their hue, darker on light). `Palette::current(cx)` reads the base layer's `Theme::appearance`, which the component layer's `Theme::change` keeps in step, so this crate needs no `component` feature. A unit test holds both tables to WCAG contrast (4.5:1 text, 3:1 marks). Custom `NodeRenderer`s should take their colours from `Palette::current(cx)` too.
 - **Node selection** here is canvas view state, not `mold_mol::Selection` (atoms/poses).
 - **GPUI smoke test**: GPUI Kit has a `test-support` feature (`TestAppContext::add_window`), but enabling it as a dev-dependency feature unifies into every `cargo test --workspace` build of the GPUI tree on Windows (`ui-viewport` included), so it is left for the app/CI owners to decide; the view is exercised by the example meanwhile.
 - **Linux/macOS**: the view is `cfg(windows)` like `ui-viewport`, so non-Windows CI builds and tests the core with no system packages. Nothing in `src/view/` is Windows-specific; lifting the gate needs only the Linux CI packages listed in ADR-0003.

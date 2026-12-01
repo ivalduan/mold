@@ -11,12 +11,13 @@
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::*;
 use mold_mol::{Arena, PoseId, Selection};
 use mold_render::host::{Event, Msg, PickReport, RenderHost};
-use mold_render::{Layer, preset};
+use mold_render::{Layer, Look, preset, srgb_hex_to_linear};
 use mold_ui_panels::Publication;
 use mold_ui_panels::view::{Connection, SelectionHub};
 use mold_ui_viewport::backend::{native_backend, wgpu_backends};
@@ -65,6 +66,8 @@ pub struct ViewportPanel {
     ready: bool,
     /// Index into `PRESETS`.
     preset: usize,
+    /// The background last sent to the render thread (sRGB 0xRRGGBB): the theme's.
+    background: Option<u32>,
 }
 
 impl std::fmt::Debug for ViewportPanel {
@@ -110,6 +113,7 @@ impl ViewportPanel {
             focused: None,
             ready: false,
             preset: COMPLEX,
+            background: None,
         }
     }
 
@@ -127,6 +131,7 @@ impl ViewportPanel {
             focused: None,
             ready: false,
             preset: COMPLEX,
+            background: None,
         }
     }
 
@@ -153,6 +158,11 @@ impl ViewportPanel {
     /// The table pose shown alone, if one is.
     pub fn focused(&self) -> Option<PoseId> {
         self.focused
+    }
+
+    /// The 3D background the render thread was last given (sRGB 0xRRGGBB).
+    pub fn background(&self) -> Option<u32> {
+        self.background
     }
 
     fn send(&self, msg: Msg) {
@@ -315,7 +325,17 @@ impl Render for ViewportPanel {
             (None, Some(scene), _) => title.push_str(&format!(" · {} atoms", scene.atoms)),
             (None, None, _) => {}
         }
-        let mut body = div().size_full().relative().bg(rgb(0x0a0c10));
+        // The 3D view sits in the panel like the rest of it: the theme's background,
+        // sent to the render thread whenever the theme changes it.
+        let background = srgb_hex(cx.theme().background);
+        if self.host.is_some() && self.background != Some(background) {
+            self.send(Msg::SetLook(Look {
+                background: srgb_hex_to_linear(background),
+                ..Look::default()
+            }));
+            self.background = Some(background);
+        }
+        let mut body = div().size_full().relative().bg(rgb(background));
         if let Some(viewport) = &self.viewport {
             body = body.child(ViewportElement {
                 viewport: viewport.clone(),
@@ -329,12 +349,29 @@ impl Render for ViewportPanel {
         };
         if let Some(hint) = hint {
             // Above the swap chain: only deferred content reaches the overlay layer.
+            // The text sits on an opaque pill: text on a transparent part of the
+            // overlay disappears over the native surface when it is dark (light theme).
+            let theme = cx.theme();
             body = body.child(
                 deferred(
                     div()
                         .absolute()
                         .inset_0()
-                        .child(chrome::empty_state(hint, cx)),
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.popover)
+                                .text_size(px(13.0))
+                                .text_color(theme.muted_foreground)
+                                .child(hint),
+                        ),
                 )
                 .priority(1),
             );
@@ -366,4 +403,12 @@ fn pump_events(events: mpsc::Receiver<Event>, cx: &mut Context<ViewportPanel>) {
         }
     })
     .detach();
+}
+
+/// A theme colour as sRGB `0xRRGGBB`, rounded (GPUI's `u32::from(Rgba)` truncates and
+/// keeps alpha).
+fn srgb_hex(color: Hsla) -> u32 {
+    let c = Rgba::from(color);
+    let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (channel(c.r) << 16) | (channel(c.g) << 8) | channel(c.b)
 }

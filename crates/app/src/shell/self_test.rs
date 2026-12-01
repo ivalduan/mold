@@ -5,13 +5,16 @@
 //!
 //! Checks: the 3D view presents a frame; the recipe opens unmodified with the file
 //! name in the title; Save As writes canonical text that re-opens to the same graph;
-//! an edit marks the document modified and undo clears it; New gives an empty graph.
+//! an edit marks the document modified and undo clears it; New gives an empty graph;
+//! switching the theme to light and back reaches the panels, the canvas and the 3D
+//! background (the user's settings file is not touched).
 
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
 use super::workspace::Workspace;
+use crate::settings::Theme;
 
 pub fn run(cx: &mut Context<Workspace>, window: &mut Window) {
     cx.spawn_in(window, async move |this, cx| {
@@ -215,6 +218,27 @@ pub fn run(cx: &mut Context<Workspace>, window: &mut Window) {
         }
         let _ = std::fs::remove_dir_all(&dir);
 
+        phase("theme");
+        for (choice, dark, background) in [
+            (Theme::Light, false, 0xffffff),
+            (Theme::Dark, true, 0x0a0a0a),
+        ] {
+            this.update_in(cx, |this, window, cx| this.set_theme(choice, window, cx))
+                .ok();
+            let want = ready.then_some(background);
+            let f = settle(&this, cx, &wait, |f| f.dark == dark && f.background == want).await;
+            println!(
+                "{choice:?}: dark {}, canvas dark {}, 3D background {:06x?}",
+                f.dark, f.canvas_dark, f.background
+            );
+            if f.dark != dark || f.canvas_dark != dark || f.background != want {
+                failures.push(format!(
+                    "theme {choice:?}: panels dark {}, canvas dark {}, 3D background {:06x?}",
+                    f.dark, f.canvas_dark, f.background
+                ));
+            }
+        }
+
         if failures.is_empty() {
             println!("SELF-TEST PASSED");
             std::process::exit(0);
@@ -263,4 +287,10 @@ pub struct Facts {
     pub focused: Option<u32>,
     /// Rows in the pose table, when it shows a node.
     pub table_rows: Option<usize>,
+    /// GPUI Kit's theme is dark.
+    pub dark: bool,
+    /// The node canvas uses its dark palette.
+    pub canvas_dark: bool,
+    /// The 3D background last sent to the render thread.
+    pub background: Option<u32>,
 }
