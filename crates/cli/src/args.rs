@@ -1,4 +1,4 @@
-//! The command line: `mold run` and `mold check`.
+//! The command line: `mold run`, `mold check` and `mold workers`.
 //!
 //! clap's builder API (the derive would pull two more crates for one 30-line struct).
 //! Parsing is separated from running so tests can build [`Command`] values directly
@@ -15,6 +15,23 @@ use mold_graph::NodeId;
 pub enum Command {
     Run(Box<RunArgs>),
     Check(CheckArgs),
+    Workers(WorkersArgs),
+}
+
+/// `mold workers list|sync`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkersArgs {
+    pub action: WorkersAction,
+    pub workers: Option<PathBuf>,
+}
+
+/// What `mold workers` does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkersAction {
+    /// Every worker, its environment kind and, for `uv`, whether it is installed.
+    List,
+    /// Install these `uv` workers' environments; every missing one when empty.
+    Sync { names: Vec<String>, offline: bool },
 }
 
 /// `mold run <recipe>`.
@@ -93,7 +110,25 @@ LEAVING THIS MACHINE:
 const AFTER_CHECK: &str = "\
 Loads the recipe, validates it against this build's node kinds and resolves every
 executor key it names, without cooking anything. Exit codes are `run`'s: 0 ok,
-3 invalid recipe, 4 misconfigured machine.";
+3 invalid recipe, 4 misconfigured machine (including a worker whose Python
+environment is not installed: `mold workers sync` installs it).";
+
+const AFTER_SYNC: &str = "\
+Installs the Python environment of each named `uv` worker (ADR-0015), or of every
+one not installed yet. Running this command is the consent: it downloads a Python
+and the worker's locked packages (from pypi.org and github.com, or the index uv is
+configured with, e.g. UV_INDEX_URL) and sends no structure or sequence data.
+`mold run` never installs anything.
+
+Environments live in $MOLD_ENVS, else %LOCALAPPDATA%\\Mold\\envs on Windows and
+~/.local/share/mold/envs elsewhere, one per lock file. `uv` is $MOLD_UV, else the
+one beside this executable, else the one on PATH.
+
+EXIT CODES:
+  0  every environment is installed
+  1  an install failed (uv's own messages are on stderr)
+  2  a named worker does not use a uv environment
+  4  a named worker is not defined, or uv or the environment directory is missing";
 
 fn workers_arg() -> Arg {
     Arg::new("workers")
@@ -211,6 +246,35 @@ pub fn cli() -> clap::Command {
                 .arg(recipe_arg())
                 .arg(workers_arg()),
         )
+        .subcommand(
+            clap::Command::new("workers")
+                .about("List workers, and install the Python environments Mold manages")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(
+                    clap::Command::new("list")
+                        .about("Every worker, its environment, and whether it is installed")
+                        .arg(workers_arg()),
+                )
+                .subcommand(
+                    clap::Command::new("sync")
+                        .about("Install uv worker environments (downloads; sends no structure data)")
+                        .after_help(AFTER_SYNC)
+                        .arg(
+                            Arg::new("names")
+                                .value_name("WORKER")
+                                .action(ArgAction::Append)
+                                .help("Workers to install (default: every uv worker not installed yet)"),
+                        )
+                        .arg(
+                            Arg::new("offline")
+                                .long("offline")
+                                .action(ArgAction::SetTrue)
+                                .help("Install from uv's cache only, with no network"),
+                        )
+                        .arg(workers_arg()),
+                ),
+        )
 }
 
 /// Parse `argv` (including the program name). A `--help`, `--version` or usage error
@@ -228,6 +292,25 @@ where
             recipe: path(sub, "recipe"),
             workers: sub.get_one::<PathBuf>("workers").cloned(),
         }),
+        "workers" => {
+            let (action, m) = sub.subcommand().expect("a workers subcommand is required");
+            Command::Workers(WorkersArgs {
+                action: match action {
+                    "list" => WorkersAction::List,
+                    "sync" => WorkersAction::Sync {
+                        names: m
+                            .get_many::<String>("names")
+                            .into_iter()
+                            .flatten()
+                            .cloned()
+                            .collect(),
+                        offline: m.get_flag("offline"),
+                    },
+                    other => unreachable!("unknown workers subcommand `{other}`"),
+                },
+                workers: m.get_one::<PathBuf>("workers").cloned(),
+            })
+        }
         other => unreachable!("unknown subcommand `{other}`"),
     })
 }
@@ -336,6 +419,53 @@ mod tests {
         assert!(!r.write_outputs);
         assert!(r.allow_network);
         assert_eq!(r.verbosity, 2);
+    }
+
+    #[test]
+    fn workers_list_and_sync_parse() {
+        assert_eq!(
+            parse(["mold", "workers", "list"]).unwrap(),
+            Command::Workers(WorkersArgs {
+                action: WorkersAction::List,
+                workers: None
+            })
+        );
+        assert_eq!(
+            parse([
+                "mold",
+                "workers",
+                "sync",
+                "rdkit",
+                "other",
+                "--offline",
+                "--workers",
+                "w"
+            ])
+            .unwrap(),
+            Command::Workers(WorkersArgs {
+                action: WorkersAction::Sync {
+                    names: vec!["rdkit".into(), "other".into()],
+                    offline: true
+                },
+                workers: Some(PathBuf::from("w"))
+            })
+        );
+        assert!(parse(["mold", "workers"]).is_err(), "an action is required");
+        let help = parse(["mold", "workers", "sync", "--help"])
+            .unwrap_err()
+            .to_string();
+        for want in [
+            "consent",
+            "sends no structure",
+            "MOLD_ENVS",
+            "MOLD_UV",
+            "never installs",
+        ] {
+            assert!(
+                help.contains(want),
+                "`mold workers sync --help` should mention {want:?}"
+            );
+        }
     }
 
     #[test]

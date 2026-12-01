@@ -23,7 +23,7 @@ exits the process and never touches `std::env::args`, which is why a test can co
 recipe in process and compare its bytes with what the binary wrote
 (`tests/replay.rs`).
 
-Public API: `Command`/`RunArgs`/`CheckArgs`, `parse`, `cli` (the clap command, so
+Public API: `Command`/`RunArgs`/`CheckArgs`/`WorkersArgs`/`WorkersAction`, `parse`, `cli` (the clap command, so
 `--help` can be tested), `run`, `Exit`, and `out::{write_outputs, terminal_nodes,
 pose_table_csv, Written}`.
 
@@ -89,6 +89,21 @@ owner 2026-11-30):
   run directory therefore does not buy a public server's compute again.
 - `mold check` reports the same thing and sends nothing. It stays **exit 0**: the recipe
   is valid, it just needs a flag to run.
+
+### Python environments: `mold workers` (ADR-0015)
+- **`mold workers list`**: every worker, its environment kind, and for a `uv` worker
+  whether it is installed and where.
+- **`mold workers sync [WORKER…] [--offline]`**: installs the named `uv` workers'
+  environments, or every one not installed yet. **Running it is the consent**: it says
+  what it downloads (`envs::WHAT_IT_DOWNLOADS`) before each install and streams uv's
+  output on stderr. Every name is checked before anything is downloaded. Exit 0 all
+  installed · 1 an install failed · 2 a named worker is not a `uv` worker · 4 unknown
+  worker, no `uv`, or no environment directory.
+- **`mold run` never installs.** A recipe whose reachable nodes use a `uv` worker that
+  is not installed exits **4** before anything is created, naming the nodes and the
+  `mold workers sync` line. `mold check` reports the same and exits 4. Unlike the MSA
+  case (exit 0, a flag away), this machine cannot run it as it is.
+- `$MOLD_ENVS` moves the environments; `$MOLD_UV` names the `uv` to use.
 
 ### What it writes
 One file per **output port** of every terminal node (or of `--targets`), named
