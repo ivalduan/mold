@@ -14,8 +14,12 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
-use mold_jobs::{ENV_MARKER_FILE, Environment, Manifest, Workers};
+use mold_jobs::uv_lock::{self, Download, WheelPlatform};
+use mold_jobs::{ENV_MARKER_FILE, Environment, Manifest, UV_LOCK_FILE, Workers};
 
 use crate::{Error, ErrorKind};
 
@@ -151,6 +155,16 @@ pub fn describe(m: &Manifest) -> String {
 }
 
 impl Install {
+    /// What this install would download here, from the worker's `uv.lock`: an
+    /// estimate for the question asked before it ([`uv_lock::download`]). uv's cache
+    /// can make it smaller; the Python interpreter is not counted.
+    pub fn download(&self) -> Result<Download, String> {
+        let path = self.project.join(UV_LOCK_FILE);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        uv_lock::download(&text, WheelPlatform::current())
+    }
+
     /// The `uv` command line this install runs.
     pub fn command(&self, uv: &Path, offline: bool) -> Command {
         let mut c = Command::new(uv);
@@ -176,31 +190,21 @@ impl Install {
     /// Install with `uv` (see [`Install::run_with`]); `log` gets uv's output line by
     /// line. Blocks until uv exits.
     pub fn run(&self, uv: &Path, offline: bool, log: &mut dyn FnMut(&str)) -> Result<(), String> {
-        let mut cmd = self.command(uv, offline);
-        self.run_with(log, |log| {
-            let mut child = cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("cannot start {}: {e}", uv.display()))?;
-            let mut tail: Vec<String> = Vec::new();
-            if let Some(stderr) = child.stderr.take() {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    log(&line);
-                    tail.push(line);
-                    if tail.len() > 20 {
-                        tail.remove(0);
-                    }
-                }
-            }
-            let status = child.wait().map_err(|e| e.to_string())?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(format!("`uv sync` {status}:\n{}", tail.join("\n")))
-            }
-        })
+        self.run_cancellable(uv, offline, log, &AtomicBool::new(false))
+    }
+
+    /// [`Install::run`], stopped when `cancel` is set: uv is killed, and the
+    /// half-built environment removed as after any failure ([`CANCELLED`]). Checked
+    /// every few tens of milliseconds, so an app can offer a Cancel button.
+    pub fn run_cancellable(
+        &self,
+        uv: &Path,
+        offline: bool,
+        log: &mut dyn FnMut(&str),
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let cmd = self.command(uv, offline);
+        self.run_with(log, |log| run_command(cmd, log, cancel))
     }
 
     /// The install around `sync`, which builds the environment in [`Install::dir`]:
@@ -240,6 +244,79 @@ impl Install {
         }
         drop(guard);
         r
+    }
+}
+
+/// The error of an install stopped through its cancel flag.
+pub const CANCELLED: &str = "the install was cancelled";
+
+/// Run `cmd`, passing its stderr to `log` line by line, until it exits or `cancel` is
+/// set (then it is killed). Its last lines are in the error when it fails.
+fn run_command(
+    mut cmd: Command,
+    log: &mut dyn FnMut(&str),
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start {program}: {e}"))?;
+    // Lines arrive on their own thread so this one can watch `cancel` between them.
+    let (tx, rx) = mpsc::channel::<String>();
+    let reader = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    let mut tail: Vec<String> = Vec::new();
+    let status = loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => {
+                log(&line);
+                tail.push(line);
+                if tail.len() > 20 {
+                    tail.remove(0);
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            // stderr closed: the process is exiting, or closed it early. Nothing more
+            // to read, so wait here instead of spinning on the closed channel.
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(50)),
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            // The reader is not joined: a process uv started can still hold the pipe,
+            // and the thread ends by itself when that closes.
+            drop(reader);
+            return Err(CANCELLED.into());
+        }
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+    };
+    // What uv wrote just before exiting, without waiting on a pipe that a process it
+    // started may still hold open.
+    drop(reader);
+    while let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
+        log(&line);
+        tail.push(line);
+    }
+    if tail.len() > 20 {
+        tail.drain(..tail.len() - 20);
+    }
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("`uv sync` {status}:\n{}", tail.join("\n")))
     }
 }
 
@@ -393,7 +470,7 @@ mod tests {
         assert!(!f.workers.missing_environments().is_empty());
 
         let mut lines = Vec::new();
-        i.run_with(&mut |l| lines.push(l.to_string()), |log| {
+        i.run_with(&mut |l| lines.push(l.trim().to_string()), |log| {
             std::fs::create_dir_all(&i.dir).unwrap();
             assert!(!marker.exists(), "the marker comes after sync");
             log("installed 1 package");
@@ -408,6 +485,91 @@ mod tests {
             plan(&f.workers, "chem").unwrap(),
             Plan::Installed(i.dir.clone())
         );
+    }
+
+    /// A shell command line, for standing in for uv.
+    fn shell(line: &str) -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", line]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", line]);
+            c
+        }
+    }
+
+    /// The app's Cancel button: uv is killed within moments, and the half-built
+    /// environment and the install guard are gone, as after any failure.
+    #[test]
+    fn a_cancelled_install_stops_uv_and_leaves_nothing() {
+        let fx = Fixture::new("cancel");
+        let i = fx.install();
+        let cancel = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let sleeper = if cfg!(windows) {
+            "echo started 1>&2 & ping -n 30 127.0.0.1 >NUL"
+        } else {
+            "echo started >&2; sleep 30"
+        };
+        let mut lines = Vec::new();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            i.run_with(&mut |l| lines.push(l.trim().to_string()), |log| {
+                std::fs::create_dir_all(&i.dir).unwrap();
+                run_command(shell(sleeper), log, &cancel)
+            })
+        });
+        assert_eq!(r, Err(CANCELLED.to_string()));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(lines, ["started"]);
+        assert!(!i.dir.exists());
+        let mut guard = OsString::from(i.dir.as_os_str());
+        guard.push(".installing");
+        assert!(!PathBuf::from(guard).exists());
+    }
+
+    #[test]
+    fn a_failing_uv_is_reported_with_its_last_lines() {
+        let fx = Fixture::new("fails");
+        let i = fx.install();
+        let line = if cfg!(windows) {
+            "echo resolving 1>&2 & echo no wheel for this platform 1>&2 & exit 3"
+        } else {
+            "echo resolving >&2; echo no wheel for this platform >&2; exit 3"
+        };
+        let mut lines = Vec::new();
+        let e = i
+            .run_with(&mut |l| lines.push(l.trim().to_string()), |log| {
+                run_command(shell(line), log, &AtomicBool::new(false))
+            })
+            .unwrap_err();
+        assert!(e.contains("no wheel for this platform"), "{e}");
+        assert_eq!(lines, ["resolving", "no wheel for this platform"]);
+        assert!(!i.dir.exists());
+    }
+
+    /// The shipped RDKit worker's estimate, as the app's question shows it.
+    #[test]
+    fn an_install_estimates_its_download_from_the_lock() {
+        let workers =
+            Workers::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers"))
+                .unwrap()
+                .with_env_root(std::env::temp_dir().join("mold-envs-estimate-never-created"));
+        let Plan::Install(i) = plan(&workers, "rdkit").unwrap() else {
+            panic!("not installed under a root that does not exist");
+        };
+        let d = i.download().unwrap();
+        assert_eq!(d.packages, 3, "{d:?}");
+        assert!(d.bytes > 20_000_000, "{d:?}");
     }
 
     #[test]
