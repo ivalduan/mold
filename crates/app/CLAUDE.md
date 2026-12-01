@@ -21,12 +21,15 @@ run, through `mold-session`).
 ## Acceptance tests (the v0.1 definition of done, end to end)
 - [ ] Fresh clone to running demo in under 10 minutes (one command).
 - [ ] The 11-node graph runs on the fixture; 300 co-folded poses scrub at 60 FPS.
-- [ ] Graph saves to TOML and `mold run` replays it with identical outputs.
+- [ ] Graph saves to TOML and `mold run` replays it with identical outputs. *(Runtime
+  half done: `runtime/tests.rs` cooks the fixture through the app's runtime and
+  through `mold run` and compares every artefact byte for byte. Still to do: the same
+  from a graph built and saved in the window.)*
 
 ## Run it
 ```sh
 cargo run -p mold-app --release -- crates/cli/tests/fixtures/egfr_mock_cofold.toml
-cargo run -p mold-app --release -- --self-test [recipe.toml]   # exits 0 on success
+cargo run -p mold-app --release -- --self-test [recipe.toml]   # exits 0 on success; runs the graph too
 ```
 `--workers DIR` points at worker manifests (default as `mold`: `$MOLD_WORKERS`, else the
 nearest `workers/` above the executable).
@@ -34,6 +37,10 @@ nearest `workers/` above the executable).
 ## Layout of the crate
 - `src/document.rs` — GPUI-free, tested headless on every OS: the open recipe (path,
   what is on disk), "modified", title, canonical atomic save, layout ⇄ canvas positions.
+- `src/runtime.rs` — GPUI-free, tested headless: run options beside the recipe, the
+  consent question, the cook on a background thread with cancel, the result summary.
+  `runtime/tests.rs` holds **the parity test**: the fixture recipe cooked through the
+  app's runtime and through `mold_cli::run` writes byte-identical artefacts.
 - `src/shell/` — Windows only for now (like every UI crate's view):
   `workspace.rs` (root view: document, graph, panels, file actions, close prompt),
   `viewport.rs` (render host + native surface), `actions.rs` (actions, key bindings,
@@ -63,14 +70,30 @@ nearest `workers/` above the executable).
 - **Editing registry vs run registry**: the app edits against `Host::registry()` (no
   network); a run gets its own from `mold_session::prepare` with the permission it was
   given. Same specs, so a recipe that loads in one loads in the other.
+- **Running is `mold run`'s path.** `mold_session::prepare` (the same call the CLI
+  makes), then `Run::cook` on a `mold-cook` thread with a `CancelToken`; the graph's
+  `Observer` feeds the canvas badges through a channel. The run directory and MSA cache
+  sit beside a saved recipe, where `mold run` puts them, so a graph cooked in the app
+  is a cache hit for `mold run` and the other way round (checked by hand: app run, then
+  `mold run` → `0 cooked, 4 cached`). An untitled graph runs in its own temp directory.
+- **Consent is a question, not a flag.** Before a run, `Host::network_destinations`
+  says where each MSA node would send its sequence; the app asks (Send and run /
+  Cancel) and a yes becomes `RunOptions::allow_network` for that run only. A remote
+  executor is asked about the same way, after `prepare` and before the cook starts.
+  Nothing is remembered between runs, on purpose (ADR-0014: consent does not travel).
+- **A run belongs to its graph.** Opening or starting a new recipe drops the cook
+  (dropping a `Cook` cancels it and joins its thread, so no worker outlives it), and a
+  generation counter keeps a late event from an older run off the new graph's badges.
+- **Running does not modify the document.** Provenance from a run is not written back
+  yet (`mold run --save-provenance` does it headless).
 - **The self-test needs no screen capture**: on a locked workstation every capture is
   black, but DirectComposition still presents, so `--self-test` checks the first frame
   through the render thread's `Ready` event.
 
 ## Not done yet (next PRs)
-- Run from the app through `mold-session`: badges, the consent prompt before an MSA
-  query leaves the machine, the remote announcement, cancel; outputs into the viewport
-  and the pose table; the selection bus between table and viewport; inspect a node.
+- Outputs into the viewport and the pose table; the selection bus between table and
+  viewport; inspect a node (`last_run` holds the items).
+- Provenance from an in-app run into the saved recipe.
 - One-command demo from a fresh clone, `dxcompiler.dll` beside the executable
   (render looks there first; dev machines use the Windows SDK's), CONTRIBUTING section.
 - Viewport context menu; a viewport click does not dismiss an open GPUI Kit dropdown

@@ -118,6 +118,7 @@ mold-nodes = { path = "crates/nodes" }
 mold-jobs = { path = "crates/jobs" }
 mold-recipe = { path = "crates/recipe" }
 mold-session = { path = "crates/session" }
+mold-cli = { path = "crates/cli" }
 mold-ui-graph = { path = "crates/ui-graph" }
 mold-ui-viewport = { path = "crates/ui-viewport" }
 mold-ui-panels = { path = "crates/ui-panels" }

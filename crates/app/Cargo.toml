@@ -35,5 +35,10 @@ mold-render.workspace = true
 [target.'cfg(windows)'.dependencies]
 gpui-kit = { workspace = true, features = ["component"] }
 
+[dev-dependencies]
+# The acceptance test compares what the app's runtime cooks with what `mold run`
+# writes, through the CLI's own artefact writer.
+mold-cli.workspace = true
+
 [lints]
 workspace = true
