@@ -67,13 +67,21 @@ Schema and validation: [crates/jobs/src/manifest.rs](../crates/jobs/src/manifest
 |---|---|---|
 | `name` | yes | lowercase letters, digits, `-`, `_`; must equal the directory name |
 | `executable` | yes | the command line; `"double quotes"` group words. A bare program name is looked up in the worker search path, the manifest's directory, then `PATH`; a relative path is relative to the manifest |
-| `environment` | yes | `"none"` or `"conda:<env>"` (launched as `conda run --no-capture-output -n <env> …`). Declared, never installed or repaired by the app |
+| `environment` | yes | `"none"`, `"conda:<env>"` (launched as `conda run --no-capture-output -n <env> …`) or `"uv"` (below). `none` and `conda:` are declared, never installed or repaired by the app. A `uv` environment is installed by Mold ([ADR-0015](../adr/0015-python-workers.md)) |
 | `needs_gpu` | yes | `true` → each item needs one GPU (`Manifest::needs`) |
 | `model` | yes | |
 | `model_version` | no | pinned deliberately |
 | `license` | no | |
 
 An invalid manifest fails the load of the workers directory, naming the file and the problem, before any executor exists.
+
+### `uv` environments ([ADR-0015](../adr/0015-python-workers.md))
+- **The project:** `pyproject.toml` and `uv.lock` beside the manifest, both required when the manifest loads.
+- **The name:** the environment is **`<environment root>/<lock hash>`**. The hash is the BLAKE3 of `uv.lock` with every CRLF read as LF, as 64 hex digits (`mold_jobs::lock_hash`; `Environment::identity()`). The same lock names the same environment on every machine, and a changed lock names a new one; the old one stays. The environment root is `%LOCALAPPDATA%\Mold\envs` on Windows and `$XDG_DATA_HOME/mold/envs` (else `~/.local/share/mold/envs`) elsewhere (`mold_jobs::default_env_root`, set with `Workers::with_env_root`).
+- **Installed means `pyvenv.cfg` exists in that directory.** An installer must build the environment elsewhere and rename it into place, so a directory with the marker is complete and an interrupted install never counts. `Workers::missing_environments()` lists the `uv` workers that are not installed, so a run can refuse before cooking and name them.
+- **Launch:** no prefix and no `uv` at run time. A bare program name (`python`, a console script) is looked up **only** in the environment's `Scripts\` (Windows) or `bin/` directory, never on `PATH`, where another Python would answer silently. A path is taken relative to the manifest. The process gets `VIRTUAL_ENV` and the scripts directory first on `PATH`, as activation would set them.
+- **A worker whose environment is not installed** fails its item before launch, nothing cached, and the message names the command that installs it (`mold workers sync <name>`).
+- **Local only in v0.1:** a `uv` worker on an `ssh` profile is refused before anything is staged or sent, and through `wsl` before `wsl.exe` starts.
 
 ## Backends
 Decided in [ADR-0009](../adr/0009-execution-flavours.md): this protocol is the payload of **every** execution flavour. The `local` executor (incl. WSL2 via a `wsl.exe` prefix: only the run directory's path is translated) and the `ssh` executor send the same `JobSpec` and read the same event stream; Slurm and other batch schedulers later append the same lines to `run_dir/events.ndjson`. The job spec and event stream must not change between local and remote execution: that's the test of whether this protocol is designed right, and `workers/mock-cofold/tests/ssh_executor.rs` asserts it byte for byte between the two.

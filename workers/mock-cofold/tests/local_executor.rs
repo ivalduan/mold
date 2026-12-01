@@ -670,6 +670,68 @@ fn an_invalid_manifest_fails_before_any_item_runs() {
     );
 }
 
+// ---- uv environments (ADR-0015) -----------------------------------------------------
+
+/// Cook one `mock-uv` item through `profile` and return its state and error.
+fn cook_uv(workers: Arc<Workers>, profile: Profiles, tmp: &TempDir) -> (ItemState, String) {
+    let shared = Arc::new(Shared::default());
+    let reg = registry(1, &shared);
+    let ex = Executors::new(profile, workers, tmp.0.join("runs"));
+    let g = graph(&reg, Some("mock"), &[("worker", "mock-uv".into())]);
+    let cache = Arc::new(MemoryCache::new());
+    let items = engine(&ex, &reg, cache.clone(), &g).cook(&g, &[]).unwrap();
+    let it = &items.items(&id("cofold"))[0];
+    if it.state == ItemState::Cooked {
+        assert_eq!(poses_of(cache.get(&it.key).unwrap().as_ref()).len(), 3);
+    } else {
+        assert!(
+            cache.get(&it.key).is_none(),
+            "a failed item is never cached"
+        );
+    }
+    let e = it
+        .error
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    (it.state, e)
+}
+
+#[test]
+fn a_uv_worker_runs_from_its_installed_environment_and_never_from_path() {
+    let tmp = TempDir::new("uv");
+    let (workers, env) = uv_workers(&tmp.0);
+    assert_eq!(workers.missing_environments().len(), 1);
+
+    // Not installed: the item fails, saying what to run, although `mock-cofold` is
+    // on the search path.
+    let (state, e) = cook_uv(workers.clone(), mock_profile(1, 0), &tmp);
+    assert_eq!(state, ItemState::Failed);
+    for want in [
+        "worker `mock-uv`",
+        "not installed",
+        "mold workers sync mock-uv",
+    ] {
+        assert!(e.contains(want), "{e:?} should mention {want:?}");
+    }
+
+    install_uv_env(&env);
+    assert!(workers.missing_environments().is_empty());
+    let (state, e) = cook_uv(workers, mock_profile(1, 0), &tmp);
+    assert_eq!(state, ItemState::Cooked, "{e}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_uv_worker_is_refused_through_wsl() {
+    let tmp = TempDir::new("uv-wsl");
+    let (workers, env) = uv_workers(&tmp.0);
+    install_uv_env(&env);
+    let (state, e) = cook_uv(workers, profiles("[executor.mock]\nwsl = {}\n"), &tmp);
+    assert_eq!(state, ItemState::Failed);
+    assert!(e.contains("not through WSL"), "{e}");
+}
+
 // ---- Rust-native items on the local executor ----------------------------------------
 
 #[test]

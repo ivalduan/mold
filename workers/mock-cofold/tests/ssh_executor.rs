@@ -474,6 +474,26 @@ fn a_worker_that_is_not_installed_on_the_host_says_so() {
 }
 
 #[test]
+fn a_uv_worker_is_refused_over_ssh_before_anything_is_sent() {
+    // Refused before staging or any client runs, so no shell is needed: the double's
+    // `drop…` host would break the run anyway if anything were sent.
+    let tmp = TempDir::new("ssh-uv-workers");
+    let (workers, env) = uv_workers(&tmp.0);
+    install_uv_env(&env);
+    let (state, e) = cook_one_remote(
+        "ssh-uv",
+        "drop-box",
+        "",
+        workers,
+        &[("worker", "mock-uv".into()), ("samples", 1i64.into())],
+    );
+    assert_eq!(state, ItemState::Failed, "{e}");
+    for w in ["`mock-uv`", "uv environment", "this machine only"] {
+        assert!(e.contains(w), "{e:?} should mention {w:?}");
+    }
+}
+
+#[test]
 fn a_host_that_cannot_make_a_process_group_refuses_to_run_the_worker() {
     if !have_shell("ssh without setsid or perl") {
         return;
