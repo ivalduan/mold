@@ -69,7 +69,9 @@ pub fn run(cx: &mut Context<Workspace>, window: &mut Window) {
             while this
                 .update(cx, |this, _| this.is_running())
                 .unwrap_or(false)
-                && started_run.elapsed() < Duration::from_secs(120)
+                // The RDKit demo cooks 395 ligands through two worker runs and 790
+                // poses: about 45 s on a laptop, so this leaves room.
+                && started_run.elapsed() < Duration::from_secs(300)
             {
                 wait(100).await;
             }
@@ -119,10 +121,17 @@ pub fn run(cx: &mut Context<Workspace>, window: &mut Window) {
             // Inspect: a structure goes to the 3D view alone; a ligand set says why
             // it is not drawn.
             phase("inspect");
-            this.update(cx, |this, cx| {
-                this.inspect(&mold_graph::NodeId::new("receptor"), cx)
-            })
-            .ok();
+            let mut of_type = |ty| {
+                this.update(cx, |this, cx| this.node_with_output(ty, cx))
+                    .ok()
+                    .flatten()
+            };
+            let structure = of_type(mold_graph::PortType::Structure);
+            let ligand_set = of_type(mold_graph::PortType::LigandSet);
+            println!("inspecting {structure:?} and {ligand_set:?}");
+            if let Some(node) = &structure {
+                this.update(cx, |this, cx| this.inspect(node, cx)).ok();
+            }
             let receptor = settle(&this, cx, &wait, |f| {
                 f.scene.is_some_and(|(_, poses)| poses == 1)
             })
@@ -133,10 +142,9 @@ pub fn run(cx: &mut Context<Workspace>, window: &mut Window) {
                     receptor.scene, receptor.table_rows
                 ));
             }
-            this.update(cx, |this, cx| {
-                this.inspect(&mold_graph::NodeId::new("ligands"), cx)
-            })
-            .ok();
+            if let Some(node) = &ligand_set {
+                this.update(cx, |this, cx| this.inspect(node, cx)).ok();
+            }
             let ligands = this.update(cx, |this, cx| this.facts(cx)).expect("alive");
             if !ligands.status.contains("not drawn") {
                 failures.push(format!(

@@ -1,5 +1,6 @@
 # The demo recipe: EGFR 4WKQ and its reference ligand, co-folded 300 times by the
-# mock worker and gated. `scripts/demo.ps1` opens it in the app.
+# mock worker and gated. `scripts/demo.ps1 -Mock` opens it in the app (the default
+# demo is the RDKit chain, workers/rdkit/examples/smiles_to_cofold.toml).
 #
 #   receptor (load_structure) ──┐
 #                               ├─► cofold (mock-cofold, 300 samples) ─► gate (pose_gate)
@@ -7,8 +8,7 @@
 #
 # 300 poses over one shared receptor is the size the v0.1 frame budget is set for.
 # The worker is the deterministic stand-in, so this needs no GPU worker, no Python
-# and no network. It stands in for the eleven-node graph until the `chem` nodes
-# (SMILES → 3D) exist.
+# and no network: the demo for a machine without uv or Python.
 #
 # Paths inside a recipe are resolved as written: run it from the repository root.
 

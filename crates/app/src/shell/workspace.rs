@@ -961,6 +961,21 @@ impl Workspace {
         });
     }
 
+    /// The first node (by id) with an output of type `ty`: what the self-test
+    /// inspects, whatever the recipe calls its nodes.
+    pub(super) fn node_with_output(&self, ty: mold_graph::PortType, cx: &App) -> Option<NodeId> {
+        let doc = self.graph.read(cx);
+        doc.graph()
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                self.registry
+                    .spec(&n.kind)
+                    .is_some_and(|s| s.outputs.iter().any(|p| p.ty == ty))
+            })
+            .map(|(id, _)| id.clone())
+    }
+
     pub(super) fn facts(&self, cx: &App) -> super::self_test::Facts {
         super::self_test::Facts {
             title: self.title.clone(),
