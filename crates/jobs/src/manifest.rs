@@ -35,10 +35,13 @@ pub const UV_PROJECT_FILE: &str = "pyproject.toml";
 /// A `uv` worker's lock file, beside its manifest. Its hash names the environment.
 pub const UV_LOCK_FILE: &str = "uv.lock";
 
-/// The file that marks an installed environment: every virtual environment has one,
-/// and an installer writes the environment elsewhere and renames it into place, so a
-/// directory with this file is complete.
-pub const ENV_MARKER_FILE: &str = "pyvenv.cfg";
+/// The file that marks an installed environment. Mold's installer writes it **last**,
+/// after `uv sync` succeeded, in the environment it built in place; a directory
+/// without it is an interrupted install, never run and wiped by the next install.
+/// (Not `pyvenv.cfg`: uv writes that first. Not build-elsewhere-and-rename: a virtual
+/// environment's scripts and console launchers hold absolute paths, so a moved
+/// environment breaks them.)
+pub const ENV_MARKER_FILE: &str = "mold-env.toml";
 
 /// Where a worker's executable runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
