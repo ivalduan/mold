@@ -405,3 +405,46 @@ fn an_unbound_input_blames_the_recipe_and_an_unknown_key_the_machine() {
         ErrorKind::Config
     );
 }
+
+/// ADR-0015 §6: a node kind a `uv` worker declares is known to need that worker
+/// before the run, so its missing environment refuses the run like any worker node;
+/// and a declared kind that clashes with a built-in fails the workers' load.
+#[test]
+fn a_declared_kind_needs_its_worker_and_may_not_shadow_a_built_in() {
+    let root = std::env::temp_dir().join(format!("mold-session-decl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |kind: &str| {
+        let dir = root.join("workers").join("pychem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(mold_jobs::MANIFEST_FILE),
+            format!(
+                "name = \"pychem\"\nexecutable = \"python -m x\"\nenvironment = \"uv\"\n\
+                 needs_gpu = false\nmodel = \"rdkit\"\n\n[[node]]\nkind = \"{kind}\"\n\
+                 inputs = [{{ name = \"ligands\", type = \"LigandSet\" }}]\n\
+                 outputs = [{{ name = \"ligands\", type = \"LigandSet\" }}]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join(mold_jobs::UV_PROJECT_FILE), "[project]\n").unwrap();
+        std::fs::write(dir.join(mold_jobs::UV_LOCK_FILE), "version = 1\n").unwrap();
+    };
+
+    write("prepare_ligands");
+    let workers = load_workers(Some(&root.join("workers"))).expect("a valid manifest");
+    let h = Host::new(workers, NodeEnv::new().msa_providers());
+    let mut graph = Graph::new();
+    graph
+        .nodes
+        .insert(NodeId::new("prep"), NodeData::new("prepare_ligands"));
+    assert_eq!(
+        h.missing_environments(&graph, &h.registry(), None),
+        [(NodeId::new("prep"), "pychem".to_string())]
+    );
+
+    write(mold_nodes::kinds::POSE_GATE);
+    let e = load_workers(Some(&root.join("workers"))).expect_err("a clash");
+    assert_eq!(e.kind, ErrorKind::Config);
+    assert!(e.message.contains("built into Mold"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}

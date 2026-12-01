@@ -76,6 +76,29 @@ Model version is a **worker manifest field** (pin open-weights Boltz-2; Boltz 2.
 
 **The mock worker returns the ligand only**, so the node builds each pose from the worker's mmCIF plus the input ligand's **bonds** (a pose file has none, and everything topological in `geom` needs them). It checks the element sequence matches and fails if the worker reordered atoms.
 
+## Worker nodes: kinds declared in a manifest ([ADR-0015](../../adr/0015-python-workers.md) §6)
+A worker's `[[node]]` tables become registry kinds with no Rust per kind. The contract is in `docs/worker-protocol.md`; this crate cooks it.
+- **`WorkerNode`** (`worker_node.rs`): one per declared kind, registered by `NodeEnv::registry` when the host passes workers.
+  - **prepare:** every connected input goes to `<port>.<ext>`, and the `JobSpec` carries `kind`, the input files and every declared parameter (defaults filled in).
+  - **collect_event:** an `output` event's file is read into its port's value at once, and recorded in `Outputs::files`.
+  - **collect_finish:** every declared output must have come exactly once; an undeclared output, a repeated one or a missing one fails the item.
+  - **fingerprint:** worker name, model, model version and environment identity (a `uv` lock hash), so a new RDKit re-cooks (§5).
+  - **needs:** the manifest's.
+- **`files`**: a port's value as a file and back, per port type. Notes:
+  - A `LigandSet` writes its ligand id as each SDF title and reads it back from there.
+  - A `Sequence` writes one FASTA record per `/` chain and joins them back with `/`.
+  - A `Table` is RFC 4180 CSV. Columns are read back as UInt32, Float64, Boolean or String, the types `PoseTableCodec` stores, so a worker's table survives a restart. A negative integer column reads as Float64.
+  - Several values concatenate for `LigandSet`, `Table` and `Sequence`; any other type refuses them.
+- **`gather_ligands`** (`kinds::GATHER_LIGANDS`, graph's `WaitForAll` on `LigandSet`, ports `in`/`out`): put it in front of a worker node so one worker run takes the whole set instead of one run per ligand (§7).
+- **Clashes:** a declared kind that a built-in already has is left out of the registry, and `check_workers` reports it. `mold_session::load_workers` turns that into a configuration error. Two workers declaring one kind is `mold_jobs`' refusal. `declared_worker(workers, kind)` gives a kind's worker, which the session uses for the missing-environment check.
+- **Tests** (`tests/worker_nodes.rs`, on `mock-cofold`'s declared-kind mode, no Python):
+  - two ligands → `gather_ligands` → one worker run, ids, order and bonds intact;
+  - the `JobSpec`'s kind, input file and parameters;
+  - a missing, an undeclared and a repeated output each failing the item;
+  - the model version in the cache key;
+  - a clash with `pose_gate` reported and the built-in kept.
+  - Unit tests in `files.rs`: tables (quotes, commas, newlines, nulls, CRLF, two frames), sequences, scalars, and two one-ligand sets becoming one SDF.
+
 ## Rules
 - Adding a node must not touch any UI crate.
 - Write `docs/authoring-a-node.md` before the fifth node, not after. **Done** — and it quotes `tests/twelfth_node.rs`, so it cannot drift.
@@ -107,7 +130,7 @@ Model version is a **worker manifest field** (pin open-weights Boltz-2; Boltz 2.
 | | |
 |---|---|
 | Prepare Receptor, Align to Reference, Join Metrics, Linked 3D + SAR | nothing missing — straight `geom`/polars work |
-| Prepare Ligands, SMILES in Load Ligands (`fixtures/egfr/ligands.smi`, 395 ligands) | the generic worker processor for manifest-declared nodes, file codecs per port type, a partitioner so one worker run takes the whole set, and `workers/rdkit` ([ADR-0015](../../adr/0015-python-workers.md)) |
+| Prepare Ligands, SMILES in Load Ligands (`fixtures/egfr/ligands.smi`, 395 ligands) | `workers/rdkit` declaring them ([ADR-0015](../../adr/0015-python-workers.md)); the generic worker node, the file formats and `gather_ligands` are built |
 | Pairing mode for multimer MSAs (`/ticket/pair`) | nothing in `graph`: a second provider method and a node parameter (ADR-0014 §9) |
 | `ContactConfig` as parameters on the Interaction Profiler | nothing — nine more `ParamSpec`s, left out to keep the first PR reviewable |
 | `GateConfig::volume` (the overlap grid) as parameters | nothing — a numerical detail of one check, not a knob |

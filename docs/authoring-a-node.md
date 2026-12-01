@@ -4,6 +4,8 @@ A node is one file. Declare its ports, declare its parameters, implement `cook`,
 
 The code below is real: it is [`crates/nodes/tests/twelfth_node.rs`](../crates/nodes/tests/twelfth_node.rs), a complete twelfth node with its test, and that file is asserted to stay under 100 lines.
 
+**A node that runs Python needs no Rust at all.** A worker declares its node kinds in its manifest (`[[node]]`: ports, parameters, a doc line), and Mold's generic worker node cooks them through the worker protocol. See [worker-protocol.md](worker-protocol.md#node-kinds-declared-in-the-manifest) and [ADR-0015](../adr/0015-python-workers.md). This page is for nodes written in Rust.
+
 **Granularity first.** A step earns its own node when it has its own cache key, its own failure mode, or its own runtime. A step that can never re-run without its neighbour is a **parameter** on that neighbour, not a node.
 
 ## 1. The three methods

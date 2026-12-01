@@ -225,7 +225,11 @@ impl Host {
             .iter()
             .filter(|(id, _)| nodes.is_none_or(|r| r.contains(*id)))
             .filter_map(|(id, node)| {
-                let w = worker_param(registry, node)?;
+                // A declared kind's worker is its manifest; a built-in worker node
+                // names its own in the `worker` parameter.
+                let w = mold_nodes::declared_worker(&self.workers, &node.kind)
+                    .map(str::to_string)
+                    .or_else(|| worker_param(registry, node))?;
                 missing.contains(&w).then(|| (id.clone(), w))
             })
             .collect()
@@ -287,6 +291,12 @@ pub fn load_workers(explicit: Option<&Path>) -> Result<Arc<Workers>, Error> {
         // node needs a worker.
         None => Workers::new(),
     };
+    // A node kind a worker declares that this build cannot register (it clashes
+    // with a built-in kind) is a bad manifest, reported like any other.
+    let problems = mold_nodes::check_workers(&workers);
+    if !problems.is_empty() {
+        return Err(Error::config(problems.join("; ")));
+    }
     let workers = workers.with_search_path(search_path());
     Ok(Arc::new(match envs::env_root() {
         Some(root) => workers.with_env_root(root),

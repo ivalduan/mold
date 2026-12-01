@@ -24,6 +24,17 @@
 //! non-JSON line), `"orphan"` (spawn a child that sleeps forever, write `pids.json`,
 //! then hang), `"linger"` (spawn a child that keeps stdout open, then finish normally).
 //!
+//! **Declared node kinds** (a `JobSpec` with `kind`; ADR-0015 §6): the mock serves any
+//! kind a test manifest declares, by copying input files to outputs. String params,
+//! all optional:
+//!
+//! | param | |
+//! |---|---|
+//! | `route` | `"out=in,out2=in2"`: copy input `in` to `out/<out>.<ext>` and report it as output `out` |
+//! | `skip` | comma-separated outputs to leave unreported |
+//! | `extra` | an output name to report although the node does not declare it |
+//! | `twice` | an output to report a second time |
+//!
 //! The replay of recorded fixture runs is WS-13's (not here).
 
 use std::io::{self, Read, Write};
@@ -154,6 +165,9 @@ impl<W: Write> Out<W> {
 }
 
 fn run<W: Write>(spec: &JobSpec, out: &mut Out<W>) -> Result<(), String> {
+    if let Some(kind) = &spec.kind {
+        return run_declared(kind, spec, out);
+    }
     let p = Params::read(&spec.params)?;
     let dir = &spec.run_dir;
     let lig_path = spec
@@ -323,4 +337,76 @@ fn write_pose(
     let id = b.finish();
     mold_mol::io::write_file(&a, id, path)
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// A declared node kind: copy inputs to outputs as `route` says (see the module docs).
+fn run_declared<W: Write>(kind: &str, spec: &JobSpec, out: &mut Out<W>) -> Result<(), String> {
+    let param = |k: &str| {
+        spec.params
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let list = |s: String| -> Vec<String> {
+        s.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect()
+    };
+    let skip = list(param("skip"));
+    let job_id = spec.job_id.clone();
+    out.emit(WorkerEvent::Started {
+        job_id: job_id.clone(),
+        total: 1,
+    });
+    out.log(format!("serving declared kind `{kind}`"));
+    let dir = &spec.run_dir;
+    std::fs::create_dir_all(dir.join("out")).map_err(|e| e.to_string())?;
+    let mut reported: Vec<(String, PathBuf)> = Vec::new();
+    for pair in list(param("route")) {
+        let (to, from) = pair
+            .split_once('=')
+            .ok_or(format!("route entry `{pair}` is not `out=in`"))?;
+        let src = spec.inputs.get(from).ok_or(format!(
+            "route names input `{from}`, which the JobSpec has no file for"
+        ))?;
+        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("dat");
+        let rel = PathBuf::from(format!("out/{to}.{ext}"));
+        std::fs::copy(dir.join(src), dir.join(&rel)).map_err(|e| e.to_string())?;
+        if !skip.iter().any(|s| s == to) {
+            out.emit(WorkerEvent::Output {
+                job_id: job_id.clone(),
+                port: to.to_string(),
+                path: rel.clone(),
+            });
+        }
+        reported.push((to.to_string(), rel));
+    }
+    let first = reported.first().map(|(_, p)| p.clone());
+    for (name, which) in [(param("extra"), first.clone()), (param("twice"), None)] {
+        if name.is_empty() {
+            continue;
+        }
+        let path = which
+            .or_else(|| {
+                reported
+                    .iter()
+                    .find(|(p, _)| *p == name)
+                    .map(|(_, p)| p.clone())
+            })
+            .ok_or(format!("nothing to report as `{name}`"))?;
+        out.emit(WorkerEvent::Output {
+            job_id: job_id.clone(),
+            port: name,
+            path,
+        });
+    }
+    out.emit(WorkerEvent::Finished {
+        job_id,
+        status: JobStatus::Ok,
+        error: None,
+    });
+    Ok(())
 }
