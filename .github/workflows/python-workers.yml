@@ -1,0 +1,26 @@
+name: python-workers
+
+# Optional, and separate from `ci` on purpose: the required Rust job runs with no
+# Python (docs/v0.1-plan.md), and a Python worker's tests must not change that
+# (ADR-0015 §8). This runs each uv worker's own tests, only when they could have
+# changed: the worker, the fixtures they read, or this file.
+on:
+  push:
+    branches: [main]
+    paths: ["workers/rdkit/**", "fixtures/egfr/**", ".github/workflows/python-workers.yml"]
+  pull_request:
+    paths: ["workers/rdkit/**", "fixtures/egfr/**", ".github/workflows/python-workers.yml"]
+
+jobs:
+  rdkit:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The canonical-SMILES test is the cross-platform determinism check.
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      # --locked: the committed lock is what Mold installs; a stale one fails here.
+      - run: uv run --locked --project workers/rdkit pytest -q

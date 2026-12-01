@@ -25,7 +25,7 @@ Options: `-SelfTest` drives the window through its checks and exits 0 or 1, `-No
 ## Developer setup
 - Rust stable (pinned by `rust-toolchain.toml`).
 - **Windows is the v0.1 development platform.** Co-folding workers run under **WSL2** (ADR-0005).
-- No RDKit build: RDKit runs as a Python worker, in an environment Mold installs with `uv` ([ADR-0015](adr/0015-python-workers.md)). The `rdkit` feature of `mold-chem` is parked.
+- No RDKit build: RDKit runs as a Python worker, in an environment Mold installs with `uv` ([ADR-0015](adr/0015-python-workers.md)). Install it once with `mold workers sync rdkit` (needs `uv` on `PATH`, or `$MOLD_UV`); then `workers/rdkit/examples/smiles_to_cofold.toml` runs the fixture series from SMILES. The worker's own tests: `uv run --project workers/rdkit pytest`. The `rdkit` feature of `mold-chem` is parked.
 
 ## Before you push
 ```sh

@@ -1,0 +1,37 @@
+# RDKit worker (ADR-0015): the first worker whose nodes are declared here, not in Rust.
+# Its environment is a locked uv project beside this file; `mold workers sync rdkit`
+# installs it. Contract: docs/worker-protocol.md.
+name = "rdkit"
+executable = "python -m mold_worker_rdkit"
+environment = "uv"
+needs_gpu = false
+model = "rdkit"
+model_version = "2026.09.2"
+license = "BSD-3-Clause"
+
+[[node]]
+kind = "smiles_to_ligands"
+label = "SMILES to Ligands"
+doc = "Parse SMILES and embed each ligand in 3D (ETKDGv3). Rows that do not parse are reported in `errors`, never fatal."
+inputs = [{ name = "smiles", type = "Table" }]
+outputs = [{ name = "ligands", type = "LigandSet" }, { name = "errors", type = "Table" }]
+
+[node.params]
+smiles_column = { default = "smiles", doc = "the column holding SMILES" }
+id_column = { default = "id", doc = "the column holding each ligand's id (else ligand-<row>)" }
+hydrogens = { default = true, doc = "keep explicit hydrogens in the output" }
+optimize = { default = true, doc = "MMFF94-minimize the embedded conformer" }
+seed = { default = 42, doc = "embedding seed: same seed, same coordinates" }
+
+[[node]]
+kind = "prepare_ligands"
+label = "Prepare Ligands"
+doc = "Standardize (cleanup, largest fragment, neutralize), choose a tautomer, re-embed what changed."
+inputs = [{ name = "ligands", type = "LigandSet" }]
+outputs = [{ name = "ligands", type = "LigandSet" }, { name = "errors", type = "Table" }]
+
+[node.params]
+standardize = { default = true, doc = "cleanup, keep the largest fragment, neutralize" }
+tautomer = { default = "canonical", doc = "canonical | keep" }
+hydrogens = { default = true, doc = "keep explicit hydrogens in the output" }
+seed = { default = 42, doc = "embedding seed for ligands whose structure changed" }

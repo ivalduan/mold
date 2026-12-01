@@ -8,8 +8,8 @@ A step earns a node when it has its own cache key, failure mode or runtime. A st
 |---|---|---|---|
 | Load Structure | path → `Structure`, `Sequence` | `mol` (pdbtbx) | **built** (`load_structure`) |
 | Prepare Receptor | `Structure` → `Structure` | `mol` (protonation, altlocs, waters, chains) | not built |
-| Load Ligands | path → `LigandSet` | `mol` (SDF); SMILES and CSV through the RDKit worker (ADR-0015) | **built, SDF only** (`load_ligands`) |
-| Prepare Ligands | `LigandSet` → `LigandSet` | RDKit worker (standardize, stereo, tautomers), a manifest-declared node (ADR-0015) | not built (needs the generic worker node) |
+| Load Ligands | path → `LigandSet` | `mol` (SDF); SMILES as `load_table` → `smiles_to_ligands` (the RDKit worker, ADR-0015) | **built**: `load_ligands` (SDF) and, for SMILES, `load_table` + the declared `smiles_to_ligands` |
+| Prepare Ligands | `LigandSet` → `LigandSet` | RDKit worker (standardize, tautomers), a manifest-declared node (ADR-0015) | **built** (`prepare_ligands`, declared by `workers/rdkit`) |
 | MSA Query | `Sequence` → `Msa` | `MsaProvider` (below): `.a3m` import, ColabFold server | **built** (`msa_query`) |
 | Co-fold / Dock Runner | `Structure`, `LigandSet`, `Msa` → `PoseSet` | `jobs` + a worker. The only GPU node; checkpoint per pose | **built** (`cofold`), `Msa` port **optional** |
 | Pose Gate | `PoseSet` → `PoseSet`, `Table` | `geom` | **built** (`pose_gate`) |
@@ -90,6 +90,9 @@ A worker's `[[node]]` tables become registry kinds with no Rust per kind. The co
   - A `Table` is RFC 4180 CSV. Columns are read back as UInt32, Float64, Boolean or String, the types `PoseTableCodec` stores, so a worker's table survives a restart. A negative integer column reads as Float64.
   - Several values concatenate for `LigandSet`, `Table` and `Sequence`; any other type refuses them.
 - **`gather_ligands`** (`kinds::GATHER_LIGANDS`, graph's `WaitForAll` on `LigandSet`, ports `in`/`out`): put it in front of a worker node so one worker run takes the whole set instead of one run per ligand (§7).
+- **`split_ligands`** (`split_ligands.rs`): the opposite. One no-work item per ligand of its parent's `LigandSet`, generated once the parent cooks (`EachUpstreamCooked`), with `ligand_id`/`ligand_index` attributes as Load Ligands sets them. It sits between a worker node that makes a whole set and co-fold, which runs one ligand per item. A dynamic node does not learn which upstream port fed it, so the parent must have exactly one `LigandSet` output (a worker node's `errors` table beside it is fine). Behind a partition item, which carries no outputs, it fails generation and says so.
+- **`load_table`** (`load_table.rs`): a delimited text file → one `Table` (CSV with a header; tab for `.tsv`/`.tab`/`.smi`; `header = false` + `columns` names a header-less file). A declared node takes ports, not paths, so SMILES reach `smiles_to_ligands` through it. Its fingerprint is the file's hash.
+- **End to end with the real RDKit** (2026-12-01, by hand, not in CI: it needs the installed environment): `workers/rdkit/examples/smiles_to_cofold.toml` cooks 395 ligands from `ligands.smi` through `smiles_to_ligands` → `prepare_ligands` → `split_ligands` → mock co-fold → gate in 45 s, with the 6 bad SMILES in `to3d`'s `errors` (RDKit's own messages). A second run starts no worker (0.3 s).
 - **Clashes:** a declared kind that a built-in already has is left out of the registry, and `check_workers` reports it. `mold_session::load_workers` turns that into a configuration error. Two workers declaring one kind is `mold_jobs`' refusal. `declared_worker(workers, kind)` gives a kind's worker, which the session uses for the missing-environment check.
 - **Tests** (`tests/worker_nodes.rs`, on `mock-cofold`'s declared-kind mode, no Python):
   - two ligands → `gather_ligands` → one worker run, ids, order and bonds intact;
@@ -130,7 +133,6 @@ A worker's `[[node]]` tables become registry kinds with no Rust per kind. The co
 | | |
 |---|---|
 | Prepare Receptor, Align to Reference, Join Metrics, Linked 3D + SAR | nothing missing — straight `geom`/polars work |
-| Prepare Ligands, SMILES in Load Ligands (`fixtures/egfr/ligands.smi`, 395 ligands) | `workers/rdkit` declaring them ([ADR-0015](../../adr/0015-python-workers.md)); the generic worker node, the file formats and `gather_ligands` are built |
 | Pairing mode for multimer MSAs (`/ticket/pair`) | nothing in `graph`: a second provider method and a node parameter (ADR-0014 §9) |
 | `ContactConfig` as parameters on the Interaction Profiler | nothing — nine more `ParamSpec`s, left out to keep the first PR reviewable |
 | `GateConfig::volume` (the overlap grid) as parameters | nothing — a numerical detail of one check, not a knob |

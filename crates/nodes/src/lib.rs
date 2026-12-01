@@ -28,11 +28,13 @@ mod data;
 pub mod files;
 mod load_ligands;
 mod load_structure;
+mod load_table;
 mod msa;
 mod pose_gate;
 mod profiler;
 mod protein;
 mod seq;
+mod split_ligands;
 pub mod table;
 mod worker_node;
 
@@ -47,6 +49,7 @@ pub use cofold::CoFold;
 pub use data::{Ligand, LigandSet, PoseSet, append_pose, single_pose_arena};
 pub use load_ligands::LoadLigands;
 pub use load_structure::LoadStructure;
+pub use load_table::LoadTable;
 pub use msa::{
     A3mImport, A3mRecord, COLABFOLD_ENDPOINT, ColabFoldServer, Msa, MsaCodec, MsaDestination,
     MsaError, MsaProvider, MsaProviders, MsaQuery, MsaRequest, NetworkAccess, Poll,
@@ -56,6 +59,7 @@ pub use pose_gate::PoseGate;
 pub use profiler::InteractionProfiler;
 pub use protein::ProteinRule;
 pub use seq::sequence;
+pub use split_ligands::SplitLigands;
 pub use worker_node::WorkerNode;
 
 /// The `kind` string of every node in this build: what a recipe names.
@@ -63,9 +67,11 @@ pub mod kinds {
     pub use crate::cofold::KIND as COFOLD;
     pub use crate::load_ligands::KIND as LOAD_LIGANDS;
     pub use crate::load_structure::KIND as LOAD_STRUCTURE;
+    pub use crate::load_table::KIND as LOAD_TABLE;
     pub use crate::msa::KIND as MSA_QUERY;
     pub use crate::pose_gate::KIND as POSE_GATE;
     pub use crate::profiler::KIND as INTERACTION_PROFILER;
+    pub use crate::split_ligands::KIND as SPLIT_LIGANDS;
 
     /// A partitioner: every ligand of its input in one item, so a worker node after it
     /// takes the whole set in one run (ADR-0015 §7).
@@ -73,9 +79,11 @@ pub mod kinds {
 
     /// Every built-in kind, for a palette or a test. Kinds declared by workers'
     /// manifests come on top, from the machine's workers.
-    pub const ALL: [&str; 7] = [
+    pub const ALL: [&str; 9] = [
         LOAD_STRUCTURE,
         LOAD_LIGANDS,
+        LOAD_TABLE,
+        SPLIT_LIGANDS,
         MSA_QUERY,
         COFOLD,
         POSE_GATE,
@@ -174,6 +182,8 @@ impl NodeEnv {
             .and_then(|r| r.processor(cofold))
             .and_then(|r| r.processor(PoseGate))
             .and_then(|r| r.processor(InteractionProfiler))
+            .and_then(|r| r.processor(LoadTable))
+            .and_then(|r| r.processor(SplitLigands))
             .and_then(|r| {
                 r.partitioner(mold_graph::WaitForAll::new(
                     kinds::GATHER_LIGANDS,
