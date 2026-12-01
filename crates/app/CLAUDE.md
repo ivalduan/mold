@@ -37,6 +37,11 @@ nearest `workers/` above the executable).
 ## Layout of the crate
 - `src/document.rs` — GPUI-free, tested headless on every OS: the open recipe (path,
   what is on disk), "modified", title, canonical atomic save, layout ⇄ canvas positions.
+- `src/outputs.rs` — GPUI-free, tested headless: a node's output as the panels show
+  it. Pose sets are merged **as `mold run` merges them** (items in order, `pose_id`
+  renumbered), so the table for the gate is byte-for-byte the CSV `mold run` writes
+  (tested); the scene puts the shared receptor first, and `PoseView` maps table pose
+  ids ⇄ scene pose ids.
 - `src/runtime.rs` — GPUI-free, tested headless: run options beside the recipe, the
   consent question, the cook on a background thread with cancel, the result summary.
   `runtime/tests.rs` holds **the parity test**: the fixture recipe cooked through the
@@ -84,6 +89,20 @@ nearest `workers/` above the executable).
 - **A run belongs to its graph.** Opening or starting a new recipe drops the cook
   (dropping a `Cook` cancels it and joins its thread, so no worker outlives it), and a
   generation counter keeps a late event from an older run off the new graph's badges.
+- **What a run shows.** After a run, the last node (topologically) with a `PoseSet`
+  output: the end of the pose pipeline. The "→" in a node's header (inspect, principle
+  #3) shows that node instead: poses → 3D view + table, a structure → 3D view alone, a
+  table → table alone; anything else says why in the status bar (`mold run` writes it
+  to a file). Replacing the graph clears both panels.
+- **One selection bus, pose-table ids on it.** The app owns the `SelectionHub`; the
+  table and the 3D view connect to it. The 3D view maps through its `PoseView`: one
+  selected row → that pose alone over the receptor (`ShowOnly`); none → all poses;
+  several → all poses, because the render host can show one pose or all (a "show these
+  poses" message is a `render` follow-up). The camera stays put: `Msg::Fit` frames every
+  drawn layer, the shared receptor included, so it cannot frame one pose ("fit this
+  pose" is another `render` follow-up). A 3D pick selects the pick's row (checked by
+  hand 2026-11-30: a ligand click selected row 51 and scrolled the table to it);
+  picking the receptor selects nothing.
 - **Running does not modify the document.** Provenance from a run is not written back
   yet (`mold run --save-provenance` does it headless).
 - **The self-test needs no screen capture**: on a locked workstation every capture is
@@ -91,8 +110,10 @@ nearest `workers/` above the executable).
   through the render thread's `Ready` event.
 
 ## Not done yet (next PRs)
-- Outputs into the viewport and the pose table; the selection bus between table and
-  viewport; inspect a node (`last_run` holds the items).
+- Several selected poses shown together in 3D (needs a `render` message).
+- Framing the selected pose in 3D (needs a `render` "fit this pose" message).
+- A 3D pick → row selection is checked by hand (it works), not in the self-test: a
+  synthetic click on a ligand atom can hit the pocket side chains in front of it.
 - Provenance from an in-app run into the saved recipe.
 - One-command demo from a fresh clone, `dxcompiler.dll` beside the executable
   (render looks there first; dev machines use the Windows SDK's), CONTRIBUTING section.
