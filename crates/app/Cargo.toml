@@ -36,9 +36,10 @@ toml.workspace = true
 
 # The window, like every UI crate's view, is built on Windows only for now
 # (ADR-0002/0003): Linux CI builds and tests the headless core with no system
-# packages. "component" = GPUI Kit's component layer (menus, resizable splits).
+# packages. "component" = GPUI Kit's component layer (menus, resizable splits);
+# "assets" = its 101 bundled component icons (check marks, chevrons; ~45 KiB).
 [target.'cfg(windows)'.dependencies]
-gpui-kit = { workspace = true, features = ["component"] }
+gpui-kit = { workspace = true, features = ["component", "assets"] }
 
 [dev-dependencies]
 # The acceptance test compares what the app's runtime cooks with what `mold run`
