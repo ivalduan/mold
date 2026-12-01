@@ -41,6 +41,11 @@ pub struct JobSpec {
     /// Worker-specific parameters, passed through untouched.
     #[serde(default)]
     pub params: serde_json::Value,
+    /// The node kind this job cooks, for a worker that serves node kinds declared in
+    /// its manifest (`[[node]]`; ADR-0015 §6), so one worker can serve several. Absent
+    /// for a worker run by its own Rust node (co-fold), whose spec bytes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 impl JobSpec {
@@ -52,7 +57,14 @@ impl JobSpec {
             run_dir: PathBuf::from("."),
             inputs: BTreeMap::new(),
             params: serde_json::Value::Null,
+            kind: None,
         }
+    }
+
+    /// The declared node kind this job cooks.
+    pub fn kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = Some(kind.into());
+        self
     }
 
     /// Add an input, relative to the run directory.
@@ -103,6 +115,13 @@ impl JobSpec {
             check_relative(path)
                 .map_err(|why| ProtocolError::Spec(format!("input `{name}` {why}")))?;
         }
+        if let Some(kind) = &self.kind
+            && !crate::node_decl::valid_kind(kind)
+        {
+            return Err(ProtocolError::Spec(format!(
+                "kind {kind:?} must be lowercase letters, digits and `_`, starting with a letter"
+            )));
+        }
         Ok(())
     }
 }
@@ -128,6 +147,16 @@ pub enum WorkerEvent {
         cif_path: PathBuf,
         scores: BTreeMap<String, f64>,
     },
+    /// One output port's file, for a node kind declared in the manifest (ADR-0015 §6):
+    /// every declared output exactly once before `finished`. The file's format is the
+    /// port type's (docs/worker-protocol.md, "Files per port type").
+    Output {
+        job_id: String,
+        /// The declared output port.
+        port: String,
+        /// Relative to the run directory.
+        path: PathBuf,
+    },
     Log {
         job_id: String,
         level: LogLevel,
@@ -148,6 +177,7 @@ impl WorkerEvent {
             Self::Started { job_id, .. }
             | Self::Progress { job_id, .. }
             | Self::Pose { job_id, .. }
+            | Self::Output { job_id, .. }
             | Self::Log { job_id, .. }
             | Self::Finished { job_id, .. } => job_id,
         }
@@ -253,9 +283,17 @@ pub fn parse_event(line: &[u8]) -> Result<(serde_json::Value, WorkerEvent), Prot
         .map_err(|e| ProtocolError::Event(format!("not JSON ({e}): {}", snippet(text))))?;
     let event: WorkerEvent = serde_json::from_value(value.clone())
         .map_err(|e| ProtocolError::Event(format!("{e}: {}", snippet(text))))?;
-    if let WorkerEvent::Pose { cif_path, .. } = &event {
-        check_relative(cif_path)
-            .map_err(|why| ProtocolError::Event(format!("pose `cif_path` {why}")))?;
+    match &event {
+        WorkerEvent::Pose { cif_path, .. } => check_relative(cif_path)
+            .map_err(|why| ProtocolError::Event(format!("pose `cif_path` {why}")))?,
+        WorkerEvent::Output { port, path, .. } => {
+            if port.is_empty() {
+                return Err(ProtocolError::Event("output `port` is empty".into()));
+            }
+            check_relative(path)
+                .map_err(|why| ProtocolError::Event(format!("output `path` {why}")))?;
+        }
+        _ => {}
     }
     Ok((value, event))
 }
@@ -302,6 +340,59 @@ mod tests {
         let line = r#"{"event":"pose","job_id":"j1","pose_index":3,"cif_path":"poses/3.cif","scores":{"iptm":0.84,"plddt":0.91}}"#;
         let ev: WorkerEvent = serde_json::from_str(line).unwrap();
         assert_eq!(serde_json::to_string(&ev).unwrap(), line);
+    }
+
+    #[test]
+    fn output_event_wire_format_is_stable_and_its_path_stays_inside() {
+        let line = r#"{"event":"output","job_id":"j1","port":"ligands","path":"out/ligands.sdf"}"#;
+        let (_, ev) = parse_event(line.as_bytes()).unwrap();
+        assert_eq!(
+            ev,
+            WorkerEvent::Output {
+                job_id: "j1".into(),
+                port: "ligands".into(),
+                path: "out/ligands.sdf".into()
+            }
+        );
+        assert_eq!(serde_json::to_string(&ev).unwrap(), line);
+        for (bad, want) in [
+            (
+                r#"{"event":"output","job_id":"j","port":"x","path":"../x.sdf"}"#,
+                "output `path`",
+            ),
+            (
+                r#"{"event":"output","job_id":"j","port":"x","path":"C:\\x.sdf"}"#,
+                "output `path`",
+            ),
+            (
+                r#"{"event":"output","job_id":"j","port":"","path":"x.sdf"}"#,
+                "`port` is empty",
+            ),
+            (r#"{"event":"output","job_id":"j","path":"x.sdf"}"#, "port"),
+        ] {
+            let e = parse_event(bad.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(want), "{e:?} should mention {want:?}");
+        }
+    }
+
+    #[test]
+    fn a_spec_names_its_declared_kind_and_a_spec_without_one_is_unchanged() {
+        let spec = JobSpec::new("prep[0]")
+            .kind("prepare_ligands")
+            .input("ligands", "ligands.sdf");
+        let v = spec.to_value();
+        assert_eq!(v["kind"], "prepare_ligands");
+        assert_eq!(JobSpec::from_value(&v).unwrap(), spec);
+        // Co-fold's spec has no `kind`: its bytes are what they were.
+        assert!(JobSpec::new("j").to_value().get("kind").is_none());
+        for bad in ["", "Prepare", "rdkit.prepare", "1x"] {
+            let e = JobSpec::new("j")
+                .kind(bad)
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("kind"), "{bad:?}: {e}");
+        }
     }
 
     #[test]
