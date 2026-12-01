@@ -258,14 +258,48 @@ fn quote(s: &str) -> String {
 /// Boolean if every value is `true`/`false`, else String; an empty field is a null.
 /// These are the column types the run-directory cache stores.
 pub fn csv_read(text: &str) -> Result<DataFrame, String> {
-    let mut rows = csv_rows(text)?.into_iter();
-    let header = rows.next().ok_or("the table has no header row")?;
-    let rows: Vec<Vec<String>> = rows.collect();
+    delimited_read(text, ',', None)
+}
+
+/// [`csv_read`] with another `delimiter` (a tab for `.tsv` and `.smi`), and with the
+/// column names given instead of read from a header row when `names` is `Some`
+/// (an empty list names them `column_1`, `column_2`, …). Blank lines are skipped.
+pub fn delimited_read(
+    text: &str,
+    delimiter: char,
+    names: Option<&[String]>,
+) -> Result<DataFrame, String> {
+    let mut rows = csv_rows(text, delimiter)?
+        .into_iter()
+        .filter(|r| !(r.len() == 1 && r[0].trim().is_empty()));
+    let (header, first_row) = match names {
+        None => (rows.next().ok_or("the table has no header row")?, 2),
+        Some(names) => {
+            let rows_vec: Vec<Vec<String>> = rows.collect();
+            let width = rows_vec.first().map_or(names.len(), Vec::len);
+            let header = if names.is_empty() {
+                (1..=width).map(|i| format!("column_{i}")).collect()
+            } else {
+                names.to_vec()
+            };
+            return finish(header, rows_vec, 1);
+        }
+    };
+    finish(header, rows.collect(), first_row)
+}
+
+/// The frame of `rows` under `header`, typed per column (see [`csv_read`]).
+/// `first_row` is the 1-based line of `rows[0]`, for messages.
+fn finish(
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+    first_row: usize,
+) -> Result<DataFrame, String> {
     for (i, r) in rows.iter().enumerate() {
         if r.len() != header.len() {
             return Err(format!(
                 "row {} has {} fields; the header has {}",
-                i + 2,
+                i + first_row,
                 r.len(),
                 header.len()
             ));
@@ -315,9 +349,9 @@ pub fn csv_read(text: &str) -> Result<DataFrame, String> {
     Ok(df)
 }
 
-/// RFC 4180 records: quoted fields may hold commas, quotes (doubled) and line breaks;
+/// RFC 4180 records (with `delimiter` for the comma): quoted fields may hold delimiters, quotes (doubled) and line breaks;
 /// CRLF or LF ends a record; a final line break is optional.
-fn csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
+fn csv_rows(text: &str, delimiter: char) -> Result<Vec<Vec<String>>, String> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
@@ -339,7 +373,7 @@ fn csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
         }
         match c {
             '"' if field.is_empty() => quoted = true,
-            ',' => row.push(std::mem::take(&mut field)),
+            c if c == delimiter => row.push(std::mem::take(&mut field)),
             '\r' if chars.peek() == Some(&'\n') => {}
             '\n' => {
                 row.push(std::mem::take(&mut field));
