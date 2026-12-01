@@ -1,0 +1,21 @@
+[project]
+name = "mold-worker-rdkit"
+version = "0.1.0"
+description = "Mold's RDKit worker: SMILES to 3D ligands, and ligand preparation (ADR-0015)"
+readme = "README.md"
+license = "Apache-2.0"
+# Pinned with the fixtures' own RDKit (fixtures/scripts, ADR-0007), so the committed
+# canonical SMILES are what this worker produces.
+requires-python = "==3.12.*"
+dependencies = ["rdkit==2026.9.2"]
+
+[dependency-groups]
+# `mold workers sync` installs with --no-dev: tests never ship.
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["uv_build>=0.8,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

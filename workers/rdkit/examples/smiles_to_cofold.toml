@@ -1,0 +1,68 @@
+# The EGFR series from SMILES to gated poses, through the RDKit worker (ADR-0015).
+#
+#   smiles (load_table) ─► to3d (smiles_to_ligands) ─► prep (prepare_ligands)
+#        ─► each (split_ligands) ─► cofold (mock-cofold) ─► gate (pose_gate)
+#   receptor (load_structure) ──────────────────────────────┘
+#
+# The two RDKit nodes are declared in workers/rdkit/manifest.toml: no Rust is written
+# for them. Each takes the whole table in one worker run; `split_ligands` then fans the
+# prepared set out to one co-fold item per ligand. The 6 deliberately bad SMILES of the
+# fixture end up in `to3d.errors`, and the other 395 go on.
+#
+#     mold workers sync rdkit      # once: installs Python + RDKit (sends no structure data)
+#     mold run workers/rdkit/examples/smiles_to_cofold.toml
+#
+# Run it from the repository root: paths are resolved as written.
+
+[recipe]
+format = 1
+executor = "local"
+
+[node.cofold]
+kind = "cofold"
+label = "mock co-fold"
+timeout = 120.0
+inputs = { ligands = "each.ligands", receptor = "receptor.structure" }
+
+[node.cofold.params]
+worker = "mock-cofold"
+samples = 2
+seed = 7
+
+[node.each]
+kind = "split_ligands"
+label = "One item per ligand"
+inputs = { ligands = "prep.ligands" }
+
+[node.gate]
+kind = "pose_gate"
+label = "Pose gate"
+inputs = { poses = "cofold.poses" }
+
+[node.prep]
+kind = "prepare_ligands"
+label = "Prepare Ligands"
+timeout = 1800.0
+inputs = { ligands = "to3d.ligands" }
+
+[node.receptor]
+kind = "load_structure"
+label = "EGFR 4WKQ"
+
+[node.receptor.params]
+path = "fixtures/egfr/receptor.cif"
+
+[node.smiles]
+kind = "load_table"
+label = "EGFR series (SMILES)"
+
+[node.smiles.params]
+path = "fixtures/egfr/ligands.smi"
+header = false
+columns = ["smiles", "id", "pic50", "source"]
+
+[node.to3d]
+kind = "smiles_to_ligands"
+label = "SMILES to 3D"
+timeout = 1800.0
+inputs = { smiles = "smiles.table" }
