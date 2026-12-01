@@ -2,10 +2,12 @@
 
 Ligand chemistry: SMILES/SDF parsing, standardization, stereochemistry, tautomers, 2D depiction, single-conformer strain (RDKit UFF/MMFF).
 
-**Decided:** wrap RDKit via `rdkit-sys` (C++ FFI), not a pure-Rust toolkit. See [ADR-0006](../../adr/0006-rdkit-build.md).
+> **Parked (2026-12-01).** [ADR-0015](../../adr/0015-python-workers.md) supersedes ADR-0006: RDKit runs as a Python worker (`workers/rdkit`), and nothing below is being built. This crate resumes only if a node needs an RDKit call synchronously inside the interactive loop. It would then be **our own `cxx` bridge**, not `rdkit-sys` (which has no Windows support). The crate stays in the workspace unchanged so nothing downstream breaks. The scope and acceptance tests below move to `workers/rdkit`.
+
+~~**Decided:** wrap RDKit via `rdkit-sys` (C++ FFI), not a pure-Rust toolkit. See [ADR-0006](../../adr/0006-rdkit-build.md).~~
 
 ## Week-0 task (blocking)
-Smoke-test the `rdkit-sys` build on the Windows dev box (vcpkg or conda-forge) **and** on Linux, against our actual ligand set in `fixtures/`. Write up the exact steps in ADR-0006 and `CONTRIBUTING.md`.
+~~Smoke-test the `rdkit-sys` build on the Windows dev box (vcpkg or conda-forge) **and** on Linux, against our actual ligand set in `fixtures/`. Write up the exact steps in ADR-0006 and `CONTRIBUTING.md`.~~ Not done: superseded by ADR-0015.
 
 ## Scope
 - Ligand set type for the `LigandSet` port (parse 500 SMILES; a few will fail: report per-ligand errors, never abort the set).

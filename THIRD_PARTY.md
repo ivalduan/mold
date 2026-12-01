@@ -27,7 +27,10 @@ The interaction mode is doing real work here: GPL tools are acceptable only as *
 | flate2 1.1 (default features off: `rust_backend`, i.e. miniz_oxide; no C zlib) → miniz_oxide, crc32fast | nodes (the ColabFold MSA server answers with a gzipped tar) | flate2, crc32fast: MIT OR Apache-2.0; miniz_oxide: MIT OR Zlib OR Apache-2.0 (verified: crates.io metadata + the crates' own LICENSE files) | linked | in use; already in the lock |
 | proptest 1.12 | geom (dev-dependency) | MIT OR Apache-2.0 (verified: crates.io metadata) | linked into tests only | in use |
 | criterion 0.8 (default features off: no rayon, no plotters) | geom, mol, render (dev-dependency) | Apache-2.0 OR MIT (verified: crates.io metadata) | linked into benches only | in use |
-| rdkit-sys → RDKit | chem (feature `rdkit`) | BSD-3-Clause (_verify_) | linked (FFI) | planned (ADR-0006) |
+| RDKit (PyPI wheel `rdkit`) and its Python dependencies | `workers/rdkit` | BSD-3-Clause (_verify_) | subprocess: installed by Mold into a `uv` environment on the user's machine; redistributed only in the offline bundle | planned (ADR-0015) |
+| uv (Astral) | app, cli (install `uv` worker environments) | MIT OR Apache-2.0 (_verify_) | subprocess: the binary ships beside the Mold executable | planned (ADR-0015) |
+| CPython (python-build-standalone) | `uv` worker environments | PSF-2.0 plus bundled components (_verify_) | subprocess: installed by uv; redistributed only in the offline bundle | planned (ADR-0015) |
+| rdkit-sys → RDKit | chem (feature `rdkit`) | MIT (crate), BSD-3-Clause (RDKit) | linked (FFI) | **not adopted** (ADR-0015: no Windows support; our own `cxx` bridge if in-process RDKit is ever needed) |
 | gpui-flow (pacifio/gpui-flow @ `cfa5787`), edge geometry only (`src/edges/bezier.rs`, a port of xyflow's `getBezierPath`) | ui-graph | MIT (verified: upstream `LICENSE`, kept in `crates/ui-graph/src/vendor/gpui_flow/`) | vendored snippet (one function, compiled in; upstream not tracked) | in use; ADR-0004 (accepted: our own canvas) |
 | gpui-plot | ui-panels | _verify_ | linked | candidate |
 | Boltz-2 | workers/boltz2 | MIT | subprocess | planned |
