@@ -25,6 +25,7 @@ use mold_graph::Needs;
 use serde::Deserialize;
 
 use crate::error::ConfigError;
+use crate::node_decl::{self, NodeDecl, RawNode};
 
 /// The file name inside a worker's directory.
 pub const MANIFEST_FILE: &str = "manifest.toml";
@@ -104,6 +105,9 @@ pub struct Manifest {
     pub license: Option<String>,
     /// The directory the manifest was read from (relative executables resolve here).
     pub dir: PathBuf,
+    /// Node kinds this worker cooks (`[[node]]`; ADR-0015 §6). Empty for a worker
+    /// run by its own Rust node (co-fold).
+    pub nodes: Vec<NodeDecl>,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +120,8 @@ struct Raw {
     model: String,
     model_version: Option<String>,
     license: Option<String>,
+    #[serde(default)]
+    node: Vec<RawNode>,
 }
 
 impl Manifest {
@@ -156,6 +162,14 @@ impl Manifest {
                 return Err(format!("`{field}` is empty"));
             }
         }
+        let mut nodes: Vec<NodeDecl> = Vec::new();
+        for raw in raw.node {
+            let d = node_decl::parse(raw)?;
+            if nodes.iter().any(|n| n.kind == d.kind) {
+                return Err(format!("node kind `{}` is declared twice", d.kind));
+            }
+            nodes.push(d);
+        }
         Ok(Self {
             name: raw.name,
             executable,
@@ -165,6 +179,7 @@ impl Manifest {
             model_version: raw.model_version,
             license: raw.license,
             dir: dir.to_path_buf(),
+            nodes,
         })
     }
 
@@ -422,20 +437,43 @@ impl Workers {
         }
     }
 
-    /// Add one manifest. A second worker with the same name is refused.
+    /// Add one manifest. A second worker with the same name is refused, and so is a
+    /// node kind another worker already declares.
     pub fn insert(&mut self, m: Manifest) -> Result<(), ConfigError> {
+        let refuse = |message: String| ConfigError::Manifest {
+            path: m.dir.join(MANIFEST_FILE),
+            message,
+        };
         if let Some(old) = self.manifests.get(&m.name) {
-            return Err(ConfigError::Manifest {
-                path: m.dir.join(MANIFEST_FILE),
-                message: format!(
-                    "worker `{}` is already defined in {}",
-                    m.name,
-                    old.dir.display()
-                ),
-            });
+            return Err(refuse(format!(
+                "worker `{}` is already defined in {}",
+                m.name,
+                old.dir.display()
+            )));
+        }
+        for d in &m.nodes {
+            if let Some((other, _)) = self.node(&d.kind) {
+                return Err(refuse(format!(
+                    "node kind `{}` is already declared by worker `{}`",
+                    d.kind, other.name
+                )));
+            }
         }
         self.manifests.insert(m.name.clone(), m);
         Ok(())
+    }
+
+    /// Every node kind the workers declare, with the worker that cooks it, by worker
+    /// name then declaration order.
+    pub fn declared_nodes(&self) -> impl Iterator<Item = (&Manifest, &NodeDecl)> {
+        self.manifests
+            .values()
+            .flat_map(|m| m.nodes.iter().map(move |d| (m, d)))
+    }
+
+    /// The worker that declares node kind `kind`, and its declaration.
+    pub fn node(&self, kind: &str) -> Option<(&Manifest, &NodeDecl)> {
+        self.declared_nodes().find(|(_, d)| d.kind == kind)
     }
 
     /// Directories searched first for a bare executable name (e.g. `target/debug`),
@@ -689,6 +727,71 @@ model = "rdkit"
             [r"C:\Program Files\w\w.exe", "--flag", "x"]
         );
         assert_eq!(split_words(r#"a "" b"#).unwrap(), ["a", "", "b"]);
+    }
+
+    const NODES: &str = r#"
+[[node]]
+kind = "smiles_to_ligands"
+inputs = [{ name = "smiles", type = "Table" }]
+outputs = [{ name = "ligands", type = "LigandSet" }]
+
+[[node]]
+kind = "prepare_ligands"
+inputs = [{ name = "ligands", type = "LigandSet" }]
+outputs = [{ name = "ligands", type = "LigandSet" }]
+[node.params]
+standardize = true
+"#;
+
+    #[test]
+    fn a_manifest_declares_node_kinds_and_workers_find_them() {
+        let m = Manifest::parse(&format!("{MOCK}{NODES}"), Path::new("w")).unwrap();
+        let kinds: Vec<&str> = m.nodes.iter().map(|d| d.kind.as_str()).collect();
+        assert_eq!(kinds, ["smiles_to_ligands", "prepare_ligands"]);
+        assert_eq!(
+            m.nodes[1].spec().param_spec("standardize").unwrap().default,
+            mold_graph::ParamValue::Bool(true)
+        );
+        assert!(
+            Manifest::parse(MOCK, Path::new("w"))
+                .unwrap()
+                .nodes
+                .is_empty()
+        );
+
+        let mut w = Workers::new();
+        w.insert(m).unwrap();
+        let (worker, decl) = w.node("prepare_ligands").unwrap();
+        assert_eq!(
+            (worker.name.as_str(), decl.kind.as_str()),
+            ("mock-cofold", "prepare_ligands")
+        );
+        assert_eq!(w.declared_nodes().count(), 2);
+        assert!(w.node("cofold").is_none());
+
+        // Another worker may not declare a kind that is already taken.
+        let other = format!("{MOCK}{NODES}").replace("\"mock-cofold\"\nexec", "\"other\"\nexec");
+        let e = w
+            .insert(Manifest::parse(&other, Path::new("o")).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("`smiles_to_ligands` is already declared by worker `mock-cofold`"),
+            "{e}"
+        );
+
+        // Nor one manifest twice.
+        let twice =
+            format!("{MOCK}{NODES}").replace("\"smiles_to_ligands\"", "\"prepare_ligands\"");
+        let e = Manifest::parse(&twice, Path::new("w")).unwrap_err();
+        assert!(e.contains("declared twice"), "{e}");
+        // A bad declaration fails the manifest, naming the node.
+        let bad = format!("{MOCK}{NODES}").replace("type = \"Table\"", "type = \"Spreadsheet\"");
+        let e = Manifest::parse(&bad, Path::new("w")).unwrap_err();
+        assert!(
+            e.contains("node `smiles_to_ligands`") && e.contains("Spreadsheet"),
+            "{e}"
+        );
     }
 
     #[test]

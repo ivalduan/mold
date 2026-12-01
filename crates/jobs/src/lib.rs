@@ -17,6 +17,7 @@
 mod error;
 mod local;
 mod manifest;
+mod node_decl;
 mod process;
 mod profile;
 pub mod protocol;
@@ -37,6 +38,7 @@ pub use manifest::{
     ENV_MARKER_FILE, Environment, MANIFEST_FILE, Manifest, MissingEnvironment, UV_LOCK_FILE,
     UV_PROJECT_FILE, Workers, default_env_root, env_scripts_dir, lock_hash,
 };
+pub use node_decl::{DeclaredMode, NodeDecl, PortDecl, file_extension, valid_kind};
 pub use process::pid_alive;
 pub use profile::{
     DEFAULT_CONNECT_TIMEOUT_S, DEFAULT_RUN_ROOT, LOCAL, Origin, Profile, ProfileSources, Profiles,

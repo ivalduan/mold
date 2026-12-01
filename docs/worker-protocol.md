@@ -24,6 +24,7 @@ The runner writes these; a worker must not: `job.json` (the exact bytes sent on 
 - `run_dir`: always `"."`. The worker runs in its run directory, so no machine path appears in the spec, and the same bytes go to a local, WSL2 or SSH worker.
 - `inputs`: name → path **relative to the run directory**, with `/` separators. Absolute paths (`/x`, `C:\x`) and paths with `..` are refused before launch. Each input must exist in the run directory when the worker starts (the node's `prepare` puts it there).
 - `params`: worker-specific, passed through untouched.
+- `kind` (optional): the node kind this job cooks, for a worker that **declares node kinds** in its manifest ([below](#node-kinds-declared-in-the-manifest)), so one worker can serve several. Absent for a worker run by its own Rust node (co-fold), whose spec bytes are therefore unchanged.
 
 Rust nodes build it with `mold_jobs::protocol::JobSpec::new(job_id).input(..).params(..)`, then `to_value()`.
 
@@ -33,6 +34,7 @@ Rust nodes build it with `mold_jobs::protocol::JobSpec::new(job_id).input(..).pa
 | `started` | `job_id`, `total` |
 | `progress` | `job_id`, `completed`, `total` |
 | `pose` | `job_id`, `pose_index`, `cif_path` (relative, stays inside the run directory), `scores` (map name → number) |
+| `output` | `job_id`, `port` (a declared output), `path` (relative, stays inside the run directory). A declared node's result: every declared output **exactly once** before `finished` |
 | `log` | `job_id`, `level` (`debug`/`info`/`warn`/`error`), `message` |
 | `finished` | `job_id`, `status` (`ok`/`failed`/`cancelled`), `error`? |
 
@@ -72,6 +74,7 @@ Schema and validation: [crates/jobs/src/manifest.rs](../crates/jobs/src/manifest
 | `model` | yes | |
 | `model_version` | no | pinned deliberately |
 | `license` | no | |
+| `[[node]]` | no | node kinds this worker cooks ([below](#node-kinds-declared-in-the-manifest)) |
 
 An invalid manifest fails the load of the workers directory, naming the file and the problem, before any executor exists.
 
@@ -82,6 +85,52 @@ An invalid manifest fails the load of the workers directory, naming the file and
 - **Launch:** no prefix and no `uv` at run time. A bare program name (`python`, a console script) is looked up **only** in the environment's `Scripts\` (Windows) or `bin/` directory, never on `PATH`, where another Python would answer silently. A path is taken relative to the manifest. The process gets `VIRTUAL_ENV` and the scripts directory first on `PATH`, as activation would set them.
 - **A worker whose environment is not installed** fails its item before launch, nothing cached, and the message names the command that installs it (`mold workers sync <name>`).
 - **Local only in v0.1:** a `uv` worker on an `ssh` profile is refused before anything is staged or sent, and through `wsl` before `wsl.exe` starts.
+
+### Node kinds declared in the manifest ([ADR-0015](../adr/0015-python-workers.md) §6)
+A worker may declare the graph nodes it cooks, as data, so it needs no Rust code: one generic processor in `mold-nodes` serves every declared kind. Schema and validation: [crates/jobs/src/node_decl.rs](../crates/jobs/src/node_decl.rs).
+
+```toml
+[[node]]
+kind = "prepare_ligands"                     # as recipes name it
+label = "Prepare Ligands"                    # optional; what the editor shows
+doc = "Standardize, assign stereo, choose a tautomer"   # optional
+inputs = [
+  { name = "ligands", type = "LigandSet" },              # mode: per_item (default)
+  { name = "receptor", type = "Structure", mode = "broadcast" },
+  { name = "reference", type = "LigandSet", mode = "optional" },
+]
+outputs = [{ name = "ligands", type = "LigandSet" }, { name = "errors", type = "Table" }]
+
+[node.params]
+standardize = true                           # name = default (kind from the value)
+tautomer = { default = "canonical", doc = "canonical | keep" }
+```
+
+| Key | |
+|---|---|
+| `kind` | lowercase letters, digits and `_`, starting with a letter (bare in a recipe, a file name and a node id). **Unique** across this build's kinds and every worker's: a kind two workers declare fails the load of the workers directory, and one a built-in node already has fails registration |
+| `inputs` | `name` (same rule as `kind`, unique), `type` (a `PortType` name), `mode`: `per_item` (one item per upstream item; at most one per node), `broadcast` (the upstream's single item feeds every item), `optional` (a broadcast input that may be left unconnected: no entry in the spec's `inputs`) |
+| `outputs` | at least one; `name`, `type`; no `mode` |
+| `params` | `name = default` or `name = { default, doc }`. A default is a bool, integer, finite float, string or list of them; its kind is the parameter's kind. `worker` is not allowed: a declared node's worker is its manifest |
+
+A node's worker is fixed by the manifest that declares it, so its environment is known before the run, and a missing `uv` environment is refused before cooking as for any worker node. The worker's `needs_gpu` is the node's need.
+
+**One job.** For each item, the generic node writes every connected input into the run directory as **`<port>.<ext>`** in its port type's format (below), and sends a `JobSpec` with `kind`, `inputs` (`port` → that file) and `params`: **every declared parameter**, with defaults filled in, as a JSON object. The worker writes each output file anywhere inside the run directory and reports it with an `output` event; each declared output exactly once, before `finished`. A missing, repeated or undeclared output fails the item. A worker that wants to report per-record problems without failing the item (a SMILES that does not parse) sends `log` events at `warn` or declares an output for them, such as a `Table`.
+
+**A per-item input fed by a partition** (for example, every ligand gathered by a `wait_for_all` partitioner, so one worker run takes the whole set) carries several values. They are written as **one** file for the types whose format concatenates: `LigandSet` (records in member order), `Table` (rows in member order; the members must have the same columns) and `Sequence` (records in member order). For the other types, several values fail the item before launch.
+
+### Files per port type
+| `PortType` | File | Format |
+|---|---|---|
+| `Structure` | `.cif` | mmCIF |
+| `Sequence` | `.fasta` | FASTA, one record per sequence |
+| `LigandSet` | `.sdf` | SD file (V2000 or V3000), one record per ligand. The title line is the ligand's id; data items travel as they are |
+| `Msa` | `.a3m` | A3M |
+| `Table` | `.csv` | UTF-8, RFC 4180, comma-separated, a header row, `.` as the decimal point; an empty field is a null |
+| `Scalar` | `.json` | one JSON value |
+| `PoseSet` | none | not a declared node's port in protocol 1: poses stream through `pose` events |
+
+`mold_jobs::file_extension(ty)` is the table's second column.
 
 ## Backends
 Decided in [ADR-0009](../adr/0009-execution-flavours.md): this protocol is the payload of **every** execution flavour. The `local` executor (incl. WSL2 via a `wsl.exe` prefix: only the run directory's path is translated) and the `ssh` executor send the same `JobSpec` and read the same event stream; Slurm and other batch schedulers later append the same lines to `run_dir/events.ndjson`. The job spec and event stream must not change between local and remote execution: that's the test of whether this protocol is designed right, and `workers/mock-cofold/tests/ssh_executor.rs` asserts it byte for byte between the two.
