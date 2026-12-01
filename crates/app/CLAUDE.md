@@ -24,11 +24,17 @@ run, through `mold-session`).
 - [x] Fresh clone to running demo in under 10 minutes (one command). *(`scripts/demo.ps1
   -SelfTest` from a fresh clone, 2026-11-30, RTX 5060 Laptop: **4 min 25 s**: release
   build 4:17, DXC fetch, self-test with 300 poses. Crates were already in the local
-  cargo registry, so a first-ever machine adds their download.)*
-- [ ] The 11-node graph runs on the fixture; 300 co-folded poses scrub at 60 FPS. *(Until
-  the `chem` nodes exist, the demo recipe co-folds the reference ligand 300 times with
-  the mock worker: 300 poses reach the 3D view and the table; product owner,
-  2026-11-30. The frame rate is render's budget test, not re-measured here.)*
+  cargo registry, so a first-ever machine adds their download. With the RDKit default,
+  2026-12-01, same laptop, from a fresh worktree: **5 min 12 s**: release build 3:53,
+  DXC and uv fetch, `mold workers sync rdkit`, ready at 4:22; self-test 46 s, of which
+  the cook is 44 s (1189 items, 790 poses). uv's package cache was warm, so a
+  first-ever machine also downloads about 95 MB.)*
+- [ ] The 11-node graph runs on the fixture; 300 co-folded poses scrub at 60 FPS. *(The
+  demo now opens the RDKit chain, `workers/rdkit/examples/smiles_to_cofold.toml`: the
+  EGFR series from SMILES through RDKit to 790 gated mock poses, which reach the 3D
+  view and the table. Not yet the eleven nodes (no MSA, no real co-fold). `-Mock` keeps
+  the Python-free recipe that co-folds the reference ligand 300 times. The frame rate
+  is render's budget test, not re-measured here.)*
 - [ ] Graph saves to TOML and `mold run` replays it with identical outputs. *(Runtime
   half done: `runtime/tests.rs` cooks the fixture through the app's runtime and
   through `mold run` and compares every artefact byte for byte. Still to do: the same
@@ -36,7 +42,7 @@ run, through `mold-session`).
 
 ## Run it
 ```sh
-scripts/demo.ps1 [-SelfTest] [-NoDxc] [-NoLaunch]   # PowerShell: the demo from a fresh clone (CONTRIBUTING.md)
+scripts/demo.ps1 [-SelfTest] [-Mock] [-NoDxc] [-NoLaunch]   # PowerShell: the demo from a fresh clone (CONTRIBUTING.md)
 cargo run -p mold-app --release -- crates/cli/tests/fixtures/egfr_mock_cofold.toml
 cargo run -p mold-app --release -- --self-test [recipe.toml]   # exits 0 on success; runs the graph too
 ```
@@ -145,6 +151,11 @@ nearest `workers/` above the executable).
   + `dxil.dll` beside `mold-app.exe`, where render looks first. The binaries are under
   the Microsoft Software License Terms, whose redistribution conditions (pass-through
   terms, an indemnity) are why Mold does not bundle them; see THIRD_PARTY.md.
+- **The demo installs the RDKit environment before the app starts** (product owner,
+  2026-12-01): it fetches the pinned uv (SHA-256 checked) beside `mold.exe` and runs
+  `mold workers sync rdkit`, so the install question never shows in the demo or its
+  self-test. The self-test inspects the first node with a `Structure` output and the
+  first with a `LigandSet` output, not nodes by name, so it runs on either recipe.
 - **The self-test needs no screen capture**: on a locked workstation every capture is
   black, but DirectComposition still presents, so `--self-test` checks the first frame
   through the render thread's `Ready` event.
