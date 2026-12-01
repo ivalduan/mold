@@ -16,7 +16,9 @@ run, through `mold-session`).
 ## Rules
 - No domain logic here. If you write chemistry, geometry or scheduling code in this
   crate, it belongs further down. How a graph is run belongs to `mold-session`.
-- Anything painted over the viewport uses `deferred(..)` (ADR-0003).
+- Anything painted over the viewport uses `deferred(..)` (ADR-0003), and **text over
+  it sits on an opaque background**: dark text on a transparent part of the overlay
+  does not show over the native surface (found with the light theme, 2026-12-01).
 
 ## Acceptance tests (the v0.1 definition of done, end to end)
 - [x] Fresh clone to running demo in under 10 minutes (one command). *(`scripts/demo.ps1

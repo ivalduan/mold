@@ -349,12 +349,29 @@ impl Render for ViewportPanel {
         };
         if let Some(hint) = hint {
             // Above the swap chain: only deferred content reaches the overlay layer.
+            // The text sits on an opaque pill: text on a transparent part of the
+            // overlay disappears over the native surface when it is dark (light theme).
+            let theme = cx.theme();
             body = body.child(
                 deferred(
                     div()
                         .absolute()
                         .inset_0()
-                        .child(chrome::empty_state(hint, cx)),
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.popover)
+                                .text_size(px(13.0))
+                                .text_color(theme.muted_foreground)
+                                .child(hint),
+                        ),
                 )
                 .priority(1),
             );
