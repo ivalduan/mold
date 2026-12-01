@@ -24,6 +24,7 @@ pub mod protocol;
 mod runner;
 mod sched;
 mod ssh;
+pub mod uv_lock;
 mod wsl;
 
 use std::collections::BTreeMap;
