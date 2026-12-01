@@ -4,7 +4,23 @@
 Every commit carries a `Signed-off-by:` line (`git commit -s`), certifying the [Developer Certificate of Origin](https://developercertificate.org/). No CLA: lower friction for academic contributors.
 
 ## Running the demo without reading Rust
-_To be written by WS-11 before v0.1. Target: fresh clone to running demo in under 10 minutes, one command, on a workstation with an NVIDIA GPU._
+On Windows, with [Rust](https://rustup.rs) installed and a GPU with DirectX 12 or Vulkan, from a fresh clone:
+
+```powershell
+.\scripts\demo.ps1
+```
+
+It builds the app, the `mold` command line and the mock co-folding worker (release), downloads Microsoft's DirectX shader compiler (see below), and opens [`crates/app/demo/egfr_mock_300.toml`](crates/app/demo/egfr_mock_300.toml): the EGFR 4WKQ receptor and its reference ligand, co-folded 300 times and gated. No Python, no CUDA, no GPU worker, and nothing leaves your machine. The co-folding is the deterministic stand-in until the real workers land.
+
+In the app:
+- **F5** runs the graph. The badges on the nodes follow the run, and the 3D view and pose table fill with the 300 poses.
+- **Click a row** to show that pose alone in 3D. **Click a ligand** in 3D to select its row.
+- The **→** in a node's header shows that node's output, the **Poses / Complex / Cartoon / Surface / Pocket** buttons change the representation, and **Fit** frames it.
+- **Ctrl+S** saves the graph as a TOML recipe. `target\release\mold.exe run <recipe>` replays it headless and writes the same files the app shows (see [crates/cli/CLAUDE.md](crates/cli/CLAUDE.md)).
+
+Options: `-SelfTest` drives the window through its checks and exits 0 or 1, `-NoLaunch` only builds, and `-NoDxc` skips the shader compiler.
+
+**The shader compiler** (`dxcompiler.dll`) makes the 3D view's DirectX 12 shaders 3–4× faster than Windows' built-in one. It is Microsoft's software under the Microsoft Software License Terms: the script fetches the pinned official release from Microsoft's GitHub, checks its SHA-256, and copies the licences beside it into `target\release\dxc-licenses`. Mold does not redistribute it. With `-NoDxc`, the app uses the Windows SDK's copy if one is installed, else the built-in compiler.
 
 ## Developer setup
 - Rust stable (pinned by `rust-toolchain.toml`).

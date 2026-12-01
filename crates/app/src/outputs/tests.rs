@@ -106,3 +106,36 @@ fn a_set_without_a_receptor_maps_rows_to_poses_directly() {
     assert_eq!(view.scene_pose(PoseId(2)), PoseId(2));
     assert_eq!(view.table_pose(PoseId(0)), None, "no rows");
 }
+
+/// `scripts/demo.ps1` opens this recipe; a node change that breaks it should fail
+/// here, not in front of someone trying Mold for the first time.
+#[test]
+fn the_demo_recipe_is_valid_for_this_build() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("demo/egfr_mock_300.toml");
+    let registry = mold_nodes::registry();
+    let (_, recipe) = crate::document::Document::open(&path, &registry).expect("the demo recipe");
+    assert_eq!(recipe.graph.nodes.len(), 4);
+    assert_eq!(
+        recipe.graph.unbound_inputs(&registry),
+        [],
+        "every input is connected"
+    );
+    assert_eq!(
+        recipe.graph.nodes[&NodeId::new("cofold")]
+            .params
+            .get("samples"),
+        Some(&mold_graph::ParamValue::Int(300)),
+        "300 poses: the size of the frame budget"
+    );
+    for node in ["ligands", "receptor"] {
+        let Some(mold_graph::ParamValue::Str(file)) =
+            recipe.graph.nodes[&NodeId::new(node)].params.get("path")
+        else {
+            panic!("`{node}` reads a file");
+        };
+        assert!(
+            crate::test_support::repo().join(file).is_file(),
+            "{file} is committed, so a fresh clone has it"
+        );
+    }
+}
