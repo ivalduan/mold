@@ -18,7 +18,7 @@ Everything between "here is a graph" and "the engine is cooking it":
 | `Run::cook` | cook the targets; `EngineError` mapped to whose fault it is |
 | `provenance` | what answered, per node, for writing the recipe back |
 | `default_run_dir`, `msa_cache_dir`, `effective`, `reachable`, `consent`, `remote_announcements`, `set_slots`, `cache_event` | the small decisions, public so each host can test against them |
-| `envs` ([ADR-0015](../../adr/0015-python-workers.md)) | `uv` worker environments: the root (`$MOLD_ENVS`, else `mold_jobs::default_env_root`, set on the `Workers` by `load_workers`), finding `uv` (`$MOLD_UV`, beside the executable, `PATH`), `plan` (is it a `uv` worker, is it installed) and `Install::run` (`uv sync --frozen --no-dev --managed-python` in place, marker last, one install per directory, a failure leaves nothing). `WHAT_IT_DOWNLOADS` is the one sentence every host shows before an install |
+| `envs` ([ADR-0015](../../adr/0015-python-workers.md)) | `uv` worker environments: the root (`$MOLD_ENVS`, else `mold_jobs::default_env_root`, set on the `Workers` by `load_workers`), finding `uv` (`$MOLD_UV`, beside the executable, `PATH`), `plan` (is it a `uv` worker, is it installed), `Install::download` (what it would download, estimated from the `uv.lock` by `mold_jobs::uv_lock`) and `Install::run` (`uv sync --frozen --no-dev --managed-python` in place, marker last, one install per directory, a failure leaves nothing); `Install::run_cancellable` kills uv when its flag is set and fails with `CANCELLED`, leaving nothing, for the app's Cancel. `WHAT_IT_DOWNLOADS` is the one sentence every host shows before an install |
 | `Host::missing_environments`, `missing_environments_error` | the nodes whose `uv` worker is not installed; `prepare` refuses such a run (`Config`), naming the nodes and `mold workers sync <workers>` |
 
 What it does **not** own: the command line, exit codes and text on stdout/stderr
@@ -54,8 +54,10 @@ What it does **not** own: the command line, exit codes and text on stdout/stderr
   graph, run-dir and MSA-cache locations, error locations; a missing `uv` environment
   refusing the run before anything is created, and targets narrowing it away.
 - `src/envs.rs`: what `plan` refuses, the `uv sync` command line, the marker written
-  only after a successful sync, a failure leaving no directory, an interrupted install
-  wiped, two installs of one directory refused. **One real install** where `uv` and a
+  only after a successful sync, a failure leaving no directory (with uv's last lines in
+  the error), a cancelled install killed within moments and leaving nothing, an
+  interrupted install wiped, two installs of one directory refused, the RDKit
+  worker's download estimate. **One real install** where `uv` and a
   cached Python exist (this dev box): a dependency-free worker installed `--offline`,
   whose Python runs from its own directory. Elsewhere, CI included, it prints why it
   skipped.

@@ -2,6 +2,7 @@
 //!
 //! ```toml
 //! theme = "dark"   # "dark", "light" or "system"
+//! installs_allowed = ["<lock hash>"]   # worker environments the user agreed to install
 //! ```
 //!
 //! It lives at `$MOLD_SETTINGS` if set, else `%APPDATA%\Mold\settings.toml` on
@@ -11,6 +12,7 @@
 //! Settings are about the user's machine, not the recipe: nothing here goes into a
 //! recipe, and nothing here changes what a graph computes.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +51,11 @@ impl Theme {
 #[serde(default)]
 pub struct Settings {
     pub theme: Theme,
+    /// The `uv` worker environments (by lock hash, ADR-0015 §4) the user agreed to
+    /// install: asked once per environment, so a reinstall after a cleanup is not
+    /// asked again. A new lock is a new hash, and a new question.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub installs_allowed: BTreeSet<String>,
 }
 
 impl Settings {
@@ -124,8 +131,12 @@ mod tests {
         // A directory that does not exist yet, as on first use.
         let path = dir.0.join("Mold").join("settings.toml");
         for theme in Theme::ALL {
-            Settings { theme }.save(&path).unwrap();
-            assert_eq!(Settings::load(&path), (Settings { theme }, None));
+            let settings = Settings {
+                theme,
+                ..Settings::default()
+            };
+            settings.save(&path).unwrap();
+            assert_eq!(Settings::load(&path), (settings, None));
         }
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, "theme = \"system\"\n");
@@ -142,11 +153,22 @@ mod tests {
             Settings::load(&path),
             (
                 Settings {
-                    theme: Theme::Light
+                    theme: Theme::Light,
+                    ..Settings::default()
                 },
                 None
             )
         );
+    }
+
+    #[test]
+    fn allowed_installs_save_and_load_back() {
+        let dir = Scratch::new("settings-installs");
+        let path = dir.0.join("settings.toml");
+        let mut settings = Settings::default();
+        settings.installs_allowed.insert("ab".repeat(32));
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), (settings, None));
     }
 
     #[test]

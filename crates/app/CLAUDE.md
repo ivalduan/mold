@@ -53,7 +53,8 @@ nearest `workers/` above the executable).
   ids ⇄ scene pose ids.
 - `src/settings.rs` — GPUI-free, tested headless: the user's settings file (the theme).
 - `src/runtime.rs` — GPUI-free, tested headless: run options beside the recipe, the
-  consent question, the cook on a background thread with cancel, the result summary.
+  consent question, the install question and the install on a background thread with
+  cancel, the cook on a background thread with cancel, the result summary.
   `runtime/tests.rs` holds **the parity test**: the fixture recipe cooked through the
   app's runtime and through `mold_cli::run` writes byte-identical artefacts.
 - `src/shell/` — Windows only for now (like every UI crate's view):
@@ -105,6 +106,21 @@ nearest `workers/` above the executable).
   Cancel) and a yes becomes `RunOptions::allow_network` for that run only. A remote
   executor is asked about the same way, after `prepare` and before the cook starts.
   Nothing is remembered between runs, on purpose (ADR-0014: consent does not travel).
+- **A missing worker environment is a question, then an install** (ADR-0015 §4). Run
+  first asks `Host::missing_environments`; for each `uv` worker the graph needs and this
+  machine lacks, the question names the nodes, the sources (`envs::WHAT_IT_DOWNLOADS`),
+  the size (estimated from the worker's `uv.lock`: the largest wheel per package that
+  fits this platform, dev groups left out, no Python counted), where it goes and the
+  `mold workers sync` that does the same (Install and run / Cancel). The yes is kept
+  **per lock hash** in the settings (`installs_allowed`), so a reinstall of the same
+  lock is not asked again and a new lock is. The install runs `mold-session`'s
+  `Install::run_cancellable` on a `mold-install` thread, one worker after another; uv's
+  lines go to the status bar, Run becomes Cancel (which kills uv and removes the
+  half-built environment, as closing the app does), and when it ends well Run carries
+  on (the MSA question, then the cook), unless another graph was opened meanwhile. No
+  uv on this machine: a dialog says where it looked and names the command. Checked
+  headless (the question's text on the shipped RDKit lock, a missing uv); the dialog
+  itself is checked by hand.
 - **A run belongs to its graph.** Opening or starting a new recipe drops the cook
   (dropping a `Cook` cancels it and joins its thread, so no worker outlives it), and a
   generation counter keeps a late event from an older run off the new graph's badges.

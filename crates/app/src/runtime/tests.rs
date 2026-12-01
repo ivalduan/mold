@@ -159,3 +159,85 @@ fn the_summary_counts_and_names_the_first_failure() {
     };
     assert_eq!(ok.to_string(), "1 item: 0 cooked, 1 cached");
 }
+
+/// The shipped workers (the RDKit one among them), with environments under `root`.
+fn shipped_workers(root: &Path) -> Workers {
+    Workers::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers"))
+        .unwrap()
+        .with_env_root(root.to_path_buf())
+}
+
+fn rdkit_missing() -> Vec<(NodeId, String)> {
+    vec![
+        (NodeId::new("to3d"), "rdkit".into()),
+        (NodeId::new("prep"), "rdkit".into()),
+    ]
+}
+
+/// ADR-0015 §4: before the first install, one question names the sources and the size,
+/// which nodes need it, where it goes, and the command that does the same.
+#[test]
+fn the_install_question_names_the_sources_the_size_and_the_nodes() {
+    let dir = Scratch::new("install-question");
+    let workers = shipped_workers(&dir.0);
+    let pending = pending_installs(&workers, &rdkit_missing()).unwrap();
+    assert_eq!(pending.len(), 1, "one install per worker");
+    assert_eq!(pending[0].nodes.len(), 2);
+    let (headline, detail) = install_question(&pending);
+    assert_eq!(headline, "Install the Python environment for `rdkit`?");
+    for want in [
+        "`to3d`, `prep`",
+        " MB in 3 packages",
+        "pypi.org",
+        "no structure or sequence data is sent",
+        "Nothing has been downloaded yet",
+        "mold workers sync rdkit",
+    ] {
+        assert!(detail.contains(want), "{detail:?} should mention {want:?}");
+    }
+    assert!(
+        detail.contains(&pending[0].install.dir.display().to_string()),
+        "{detail}"
+    );
+    assert!(!dir.0.join("rdkit").exists() && std::fs::read_dir(&dir.0).unwrap().next().is_none());
+}
+
+#[test]
+fn an_environment_installed_meanwhile_is_not_asked_about() {
+    let dir = Scratch::new("install-meanwhile");
+    let workers = shipped_workers(&dir.0);
+    let env = workers.env_dir(workers.get("rdkit").unwrap()).unwrap();
+    std::fs::create_dir_all(&env).unwrap();
+    std::fs::write(env.join(mold_jobs::ENV_MARKER_FILE), "").unwrap();
+    assert!(
+        pending_installs(&workers, &rdkit_missing())
+            .unwrap()
+            .is_empty()
+    );
+
+    let e =
+        pending_installs(&workers, &[(NodeId::new("cofold"), "mock-cofold".into())]).unwrap_err();
+    assert!(e.message.contains("does not use a uv environment"), "{e}");
+}
+
+/// The thread's events end in `Done`, naming the worker; a failed install leaves no
+/// environment behind. (A real install and a cancelled one are `mold-session`'s tests.)
+#[test]
+fn an_install_that_cannot_start_uv_says_so_and_leaves_nothing() {
+    let dir = Scratch::new("install-no-uv");
+    let workers = shipped_workers(&dir.0.join("envs"));
+    let pending = pending_installs(&workers, &rdkit_missing()).unwrap();
+    let env = pending[0].install.dir.clone();
+    let mut install = EnvInstall::start(
+        pending.into_iter().map(|p| p.install).collect(),
+        dir.0.join("no-uv-here.exe"),
+    );
+    let events = install.take_events().unwrap();
+    let last = events.iter().last().unwrap();
+    let InstallEvent::Done(Err(e)) = last else {
+        panic!("{last:?}");
+    };
+    assert!(e.starts_with("installing `rdkit`: cannot start"), "{e}");
+    assert!(!install.is_cancelled());
+    assert!(!env.exists());
+}

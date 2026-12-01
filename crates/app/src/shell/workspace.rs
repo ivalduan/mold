@@ -18,6 +18,7 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::*;
 use mold_graph::{Editor, Graph, ItemGraph, NodeId, Registry};
 use mold_jobs::Workers;
+use mold_session::envs::Install;
 use mold_session::{Error, Host, Notice};
 use mold_ui_graph::canvas::{GraphDoc, Renderers, Vec2};
 use mold_ui_graph::view::{DefaultNodeRenderer, GraphCanvas};
@@ -31,7 +32,7 @@ use super::theme;
 use super::viewport::ViewportPanel;
 use crate::document::{self, Document};
 use crate::outputs::{self, NotShown, Shown};
-use crate::runtime::{self, Cook, CookEvent, Summary};
+use crate::runtime::{self, Cook, CookEvent, EnvInstall, InstallEvent, Summary};
 use crate::settings::{Settings, Theme};
 use polars::prelude::DataFrame;
 
@@ -58,6 +59,9 @@ pub struct Workspace {
     closing: bool,
     /// The cook in progress, if any. Dropping it cancels it and stops its workers.
     cook: Option<Cook>,
+    /// Worker environments installing before a run, if any. Dropping it stops uv
+    /// and removes what it built.
+    install: Option<EnvInstall>,
     /// Bumped whenever the graph on screen is replaced or a run starts, so events
     /// of an older run never reach the badges of a newer graph.
     run_generation: u64,
@@ -135,6 +139,7 @@ impl Workspace {
                 status: status.into(),
                 closing: false,
                 cook: None,
+                install: None,
                 run_generation: 0,
                 last_run: None,
                 table_source: None,
@@ -478,13 +483,15 @@ impl Workspace {
 
     // ---- running the graph ------------------------------------------------------------
 
+    /// A cook or an install is in progress: Run is Cancel.
     pub(super) fn is_running(&self) -> bool {
-        self.cook.is_some()
+        self.cook.is_some() || self.install.is_some()
     }
 
-    /// Run every node of the graph on screen, as `mold run` would. Asks first if a
-    /// node would send a sequence off this machine (ADR-0014): the app's answer is
-    /// the command line's `--allow-network`, for this run only.
+    /// Run every node of the graph on screen, as `mold run` would. Asks first to
+    /// install a worker environment the graph needs and this machine lacks
+    /// (ADR-0015), and if a node would send a sequence off this machine (ADR-0014):
+    /// the app's answer is the command line's `--allow-network`, for this run only.
     pub(super) fn on_run(&mut self, _: &RunGraph, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_running() {
             return;
@@ -506,6 +513,13 @@ impl Workspace {
                 list.join(", ")
             );
             self.error("Some inputs are not connected", detail, window, cx);
+            return;
+        }
+        // A worker environment the graph needs is not installed: ask to install it,
+        // then come back here (ADR-0015 §4).
+        let missing = self.host.missing_environments(&graph, &self.registry, None);
+        if !missing.is_empty() {
+            self.offer_install(&missing, window, cx);
             return;
         }
         let destinations = self.host.network_destinations(&graph, &self.registry, None);
@@ -671,6 +685,11 @@ impl Workspace {
             self.status = "cancelling…".into();
             cx.notify();
         }
+        if let Some(install) = &self.install {
+            install.cancel();
+            self.status = "cancelling the install…".into();
+            cx.notify();
+        }
     }
 
     /// The Run / Cancel button for the graph panel's header.
@@ -752,6 +771,159 @@ impl Workspace {
     fn show_nothing(&mut self, cx: &mut Context<Self>) {
         self.set_table(None, &mold_mol::pose_table::empty(), cx);
         self.viewport.update(cx, |v, cx| v.clear(cx));
+    }
+
+    // ---- installing worker environments ------------------------------------------------
+
+    /// The graph needs `uv` worker environments this machine lacks (ADR-0015 §4): ask
+    /// once per environment, naming the sources and the size, then install them on a
+    /// background thread and run. A run never installs anything by itself; this is the
+    /// user's yes, as `mold workers sync` is on the command line.
+    fn offer_install(
+        &mut self,
+        missing: &[(NodeId, String)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const CANNOT: &str = "Cannot install the worker environment";
+        let pending = match runtime::pending_installs(&self.host.workers, missing) {
+            Ok(p) => p,
+            Err(e) => return self.error(CANNOT, e.message, window, cx),
+        };
+        if pending.is_empty() {
+            // Installed since the graph was checked (by `mold workers sync`, say).
+            return self.on_run(&RunGraph, window, cx);
+        }
+        let workers: Vec<&str> = pending.iter().map(|p| p.install.worker.as_str()).collect();
+        let uv = match mold_session::envs::find_uv() {
+            Ok(uv) => uv,
+            Err(e) => {
+                let detail = format!(
+                    "{}. The graph needs the environment of {}; once uv is there, Run asks \
+                     to install it, or run `mold workers sync {}`.",
+                    e.message,
+                    workers.join(", "),
+                    workers.join(" ")
+                );
+                return self.error(CANNOT, detail, window, cx);
+            }
+        };
+        let installs: Vec<Install> = pending.iter().map(|p| p.install.clone()).collect();
+        if installs
+            .iter()
+            .all(|i| self.settings.installs_allowed.contains(&i.lock))
+        {
+            // Asked before, for these very locks: a reinstall after a cleanup.
+            return self.start_install(installs, uv, window, cx);
+        }
+        let (headline, detail) = runtime::install_question(&pending);
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &headline,
+            Some(&detail),
+            &["Install and run", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let yes = answer.await == Ok(0);
+            this.update_in(cx, |this, window, cx| {
+                if yes {
+                    this.allow_installs(&installs);
+                    this.start_install(installs, uv, window, cx);
+                } else {
+                    this.status = "run cancelled: nothing was installed".into();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Keep the user's yes, per lock hash, in the settings.
+    fn allow_installs(&mut self, installs: &[Install]) {
+        self.settings
+            .installs_allowed
+            .extend(installs.iter().map(|i| i.lock.clone()));
+        if let Some(path) = &self.settings_path
+            && let Err(e) = self.settings.save(path)
+        {
+            eprintln!("mold-app: the install answer is not kept: {e}");
+        }
+    }
+
+    /// Install on a background thread (Cancel stops it and removes what it built),
+    /// then run the graph, if it is still the graph on screen.
+    fn start_install(
+        &mut self,
+        installs: Vec<Install>,
+        uv: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.run_generation;
+        let names: Vec<String> = installs.iter().map(|i| format!("`{}`", i.worker)).collect();
+        let names = names.join(", ");
+        let mut install = EnvInstall::start(installs, uv);
+        let events = install.take_events().expect("a new install has its events");
+        self.install = Some(install);
+        self.status = format!("installing {names}…").into();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut events = events;
+            loop {
+                let (back, event) = cx
+                    .background_spawn(async move {
+                        let event = events.recv();
+                        (events, event)
+                    })
+                    .await;
+                events = back;
+                let Ok(event) = event else { break };
+                let done = matches!(event, InstallEvent::Done(_));
+                let alive = this
+                    .update_in(cx, |this, window, cx| {
+                        this.on_install_event(generation, &names, event, window, cx)
+                    })
+                    .is_ok();
+                if done || !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn on_install_event(
+        &mut self,
+        generation: u64,
+        names: &str,
+        event: InstallEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InstallEvent::Line { worker, line } => {
+                self.status = format!("installing `{worker}`: {}", line.trim()).into();
+                cx.notify();
+            }
+            InstallEvent::Done(result) => {
+                let cancelled = self.install.take().is_some_and(|i| i.is_cancelled());
+                match result {
+                    Ok(()) if generation == self.run_generation => {
+                        self.status = format!("installed {names}").into();
+                        self.on_run(&RunGraph, window, cx);
+                    }
+                    // Another graph is on screen now: installed, but not run.
+                    Ok(()) => self.status = format!("installed {names}").into(),
+                    Err(_) if cancelled => {
+                        self.status = "install cancelled: nothing was installed".into();
+                    }
+                    Err(e) => self.error("Cannot install the worker environment", e, window, cx),
+                }
+                cx.notify();
+            }
+        }
     }
 
     // ---- the theme --------------------------------------------------------------------
