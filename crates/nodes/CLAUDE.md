@@ -8,8 +8,8 @@ A step earns a node when it has its own cache key, failure mode or runtime. A st
 |---|---|---|---|
 | Load Structure | path → `Structure`, `Sequence` | `mol` (pdbtbx) | **built** (`load_structure`) |
 | Prepare Receptor | `Structure` → `Structure` | `mol` (protonation, altlocs, waters, chains) | not built |
-| Load Ligands | path → `LigandSet` | `chem` (SMILES, SDF, CSV) | **built, SDF only** (`load_ligands`) |
-| Prepare Ligands | `LigandSet` → `LigandSet` | `chem` (standardize, stereo, tautomers) | not built (needs `chem`) |
+| Load Ligands | path → `LigandSet` | `mol` (SDF); SMILES and CSV through the RDKit worker (ADR-0015) | **built, SDF only** (`load_ligands`) |
+| Prepare Ligands | `LigandSet` → `LigandSet` | RDKit worker (standardize, stereo, tautomers), a manifest-declared node (ADR-0015) | not built (needs the generic worker node) |
 | MSA Query | `Sequence` → `Msa` | `MsaProvider` (below): `.a3m` import, ColabFold server | **built** (`msa_query`) |
 | Co-fold / Dock Runner | `Structure`, `LigandSet`, `Msa` → `PoseSet` | `jobs` + a worker. The only GPU node; checkpoint per pose | **built** (`cofold`), `Msa` port **optional** |
 | Pose Gate | `PoseSet` → `PoseSet`, `Table` | `geom` | **built** (`pose_gate`) |
@@ -107,7 +107,7 @@ Model version is a **worker manifest field** (pin open-weights Boltz-2; Boltz 2.
 | | |
 |---|---|
 | Prepare Receptor, Align to Reference, Join Metrics, Linked 3D + SAR | nothing missing — straight `geom`/polars work |
-| Prepare Ligands, SMILES in Load Ligands (`fixtures/egfr/ligands.smi`, 395 ligands) | `chem` (RDKit, ADR-0006) |
+| Prepare Ligands, SMILES in Load Ligands (`fixtures/egfr/ligands.smi`, 395 ligands) | the generic worker processor for manifest-declared nodes, file codecs per port type, a partitioner so one worker run takes the whole set, and `workers/rdkit` ([ADR-0015](../../adr/0015-python-workers.md)) |
 | Pairing mode for multimer MSAs (`/ticket/pair`) | nothing in `graph`: a second provider method and a node parameter (ADR-0014 §9) |
 | `ContactConfig` as parameters on the Interaction Profiler | nothing — nine more `ParamSpec`s, left out to keep the first PR reviewable |
 | `GateConfig::volume` (the overlap grid) as parameters | nothing — a numerical detail of one check, not a knob |

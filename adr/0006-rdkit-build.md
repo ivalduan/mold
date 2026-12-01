@@ -1,6 +1,6 @@
 # 0006. RDKit via rdkit-sys, feature-gated
 
-- Status: Accepted (build steps pending week-0 smoke test)
+- Status: **Superseded by [0015](0015-python-workers.md)** (2026-12-01): RDKit runs as a Python worker; the build steps below were never recorded
 - Workstream: WS-02 chem
 
 ## Context

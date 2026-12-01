@@ -21,12 +21,12 @@ flowchart TB
   end
   subgraph CORE["Domain core: no GPUI, no async"]
     mol["mol<br/>arena, PDB/mmCIF"]
-    chem["chem<br/>RDKit FFI"]
+    chem["chem<br/>parked (ADR-0015)"]
     geom["geom<br/>KD-tree, gate"]
     render["render<br/>wgpu, WGSL"]
   end
   subgraph W["Workers: separate processes, never linked"]
-    boltz["boltz2"]; vina["vina"]; mock["mock-cofold"]
+    boltz["boltz2"]; vina["vina"]; rdkit["rdkit"]; mock["mock-cofold"]
   end
   UI --> ORCH --> CORE
   jobs -. "spawns, JSON over stdio" .-> W
@@ -58,8 +58,8 @@ Rust owns everything inside the interactive loop. Python owns anything with a ne
 | Capability | Decision | Dependency |
 |---|---|---|
 | PDB / mmCIF I/O | Wrap | pdbtbx |
-| Ligand chemistry (SMILES, stereo, 2D) | Wrap | `rdkit-sys` (C++ FFI), **decided** |
-| Ligand strain, UFF/MMFF | Wrap | RDKit, or OpenMM as a worker |
+| Ligand chemistry (SMILES, stereo, 2D) | Wrap as a worker | RDKit in a Python worker (`workers/rdkit`, a `uv` environment Mold installs), **decided** in [ADR-0015](../adr/0015-python-workers.md). Linked in-process only if an RDKit call must run inside the interactive loop |
+| Ligand strain, UFF/MMFF | Wrap as a worker | RDKit (the same worker), or OpenMM |
 | Co-folding, docking | Wrap as workers | Boltz-2, Chai-1, Vina: subprocess only |
 | Columnar pose metrics | Wrap | Polars, Arrow |
 | Spatial queries | Build | `kiddo` + own kernels |

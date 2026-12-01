@@ -25,7 +25,7 @@ Options: `-SelfTest` drives the window through its checks and exits 0 or 1, `-No
 ## Developer setup
 - Rust stable (pinned by `rust-toolchain.toml`).
 - **Windows is the v0.1 development platform.** Co-folding workers run under **WSL2** (ADR-0005).
-- RDKit for `--features rdkit`: steps to be recorded in ADR-0006 after the week-0 smoke test (vcpkg or conda-forge on Windows).
+- No RDKit build: RDKit runs as a Python worker, in an environment Mold installs with `uv` ([ADR-0015](adr/0015-python-workers.md)). The `rdkit` feature of `mold-chem` is parked.
 
 ## Before you push
 ```sh

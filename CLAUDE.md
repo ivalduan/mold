@@ -8,7 +8,7 @@ Each workstream runs in its own git worktree on branch `ws/<name>` ([docs/worktr
 If you are the **orchestrator** in the main checkout (briefing agents, reviewing and landing their PRs), follow [docs/orchestration.md](docs/orchestration.md) and check the status table in [docs/workstreams.md](docs/workstreams.md#status-2026-12-01).
 
 ## Non-negotiables (product principles)
-1. **Hub, not rewrite.** Rust builds the hub; chemistry/physics come from wrapped engines (RDKit via `rdkit-sys`, OpenMM, Boltz-2, Vina).
+1. **Hub, not rewrite.** Rust builds the hub; chemistry/physics come from wrapped engines (RDKit as a Python worker per [ADR-0015](adr/0015-python-workers.md), OpenMM, Boltz-2, Vina).
 2. **Graph ⇄ text, both ways.** Every graph serializes to a readable TOML recipe that diffs in Git and replays headless.
 3. **Every intermediate is visible.** Any node's output can be inspected; non-destructive by default.
 4. **Local-first, no IP leakage.** Proprietary structures never have to leave the user's network. Anything that sends data out (e.g. MSA query) says so in the UI first.
@@ -43,7 +43,7 @@ cargo test --workspace                       # must pass with no GPU, no Python,
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 bash scripts/check-layering.sh
-cargo test -p mold-chem --features rdkit     # only where RDKit is installed (ADR-0006)
+cargo test -p mold-chem --features rdkit     # parked (ADR-0015): no RDKit is linked in v0.1
 ```
 On this Windows machine cargo is at `%USERPROFILE%\.cargo\bin` and may not be on the Git Bash PATH: `export PATH="$HOME/.cargo/bin:$PATH"`.
 
