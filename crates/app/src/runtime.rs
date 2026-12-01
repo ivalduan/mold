@@ -1,16 +1,22 @@
 //! Running the graph from the app, GPUI-free: what to ask before anything leaves this
-//! machine, the cook on a background thread, and what to say when it ends.
+//! machine, installing the worker environments a graph needs, the cook on a background thread, and what to say when it ends.
 //!
 //! Everything about *how* a graph runs is `mold-session`'s, shared with `mold run`; this
 //! module only adds what an interactive host needs on top: a question instead of a
 //! command-line flag, a thread instead of a blocking call, and a cancel button.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 
-use mold_graph::{CancelToken, CookOptions, ItemGraph, ItemState, WorkItem};
+use mold_graph::{CancelToken, CookOptions, ItemGraph, ItemState, NodeId, WorkItem};
+use mold_jobs::Workers;
+use mold_jobs::uv_lock::{self, Download};
 use mold_nodes::MsaDestination;
+use mold_session::envs::{self, Install, Plan};
 use mold_session::{Error, Run, RunOptions};
 
 /// Where a graph that was never saved runs: a directory of its own under the system's
@@ -57,6 +63,170 @@ pub fn consent_question(destinations: &[MsaDestination]) -> (String, String) {
          instead (provider = \"a3m\").",
     );
     (headline, detail)
+}
+
+/// A worker environment the graph needs and this machine lacks, ready to install.
+#[derive(Debug, Clone)]
+pub struct PendingInstall {
+    pub install: Install,
+    /// What it would download here, or why that is not known.
+    pub download: Result<Download, String>,
+    /// The graph's nodes that need it.
+    pub nodes: Vec<NodeId>,
+}
+
+/// The installs behind `missing` (`Host::missing_environments`), one per worker. A
+/// worker installed meanwhile is left out; one that cannot be installed here is the
+/// error.
+pub fn pending_installs(
+    workers: &Workers,
+    missing: &[(NodeId, String)],
+) -> Result<Vec<PendingInstall>, Error> {
+    let mut by_worker: BTreeMap<&str, Vec<NodeId>> = BTreeMap::new();
+    for (node, worker) in missing {
+        by_worker.entry(worker).or_default().push(node.clone());
+    }
+    let mut out = Vec::new();
+    for (worker, nodes) in by_worker {
+        if let Plan::Install(install) = envs::plan(workers, worker)? {
+            let download = install.download();
+            out.push(PendingInstall {
+                install,
+                download,
+                nodes,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The question before installing worker environments (ADR-0015 §4): a headline and
+/// the details, naming the sources and the size. Like the MSA question, it asks
+/// instead of refusing; unlike it, the answer is kept (per lock hash, in the settings).
+pub fn install_question(pending: &[PendingInstall]) -> (String, String) {
+    let names: Vec<String> = pending
+        .iter()
+        .map(|p| format!("`{}`", p.install.worker))
+        .collect();
+    let headline = if pending.len() == 1 {
+        format!("Install the Python environment for {}?", names.join(", "))
+    } else {
+        format!("Install Python environments for {}?", names.join(", "))
+    };
+    let mut detail = String::new();
+    for p in pending {
+        let nodes: Vec<String> = p.nodes.iter().map(|n| format!("`{n}`")).collect();
+        let size = match &p.download {
+            Ok(d) if d.unknown.is_empty() => format!(
+                "about {} in {} package{}",
+                uv_lock::human_size(d.bytes),
+                d.packages,
+                if d.packages == 1 { "" } else { "s" }
+            ),
+            Ok(d) => format!(
+                "at least {} in {} packages (no size for {})",
+                uv_lock::human_size(d.bytes),
+                d.packages,
+                d.unknown.join(", ")
+            ),
+            Err(e) => format!("size unknown ({e})"),
+        };
+        detail.push_str(&format!(
+            "Worker `{}` (used by {}) is not installed: {size}, into {}.\n",
+            p.install.worker,
+            nodes.join(", "),
+            p.install.dir.display()
+        ));
+    }
+    let workers: Vec<&str> = pending.iter().map(|p| p.install.worker.as_str()).collect();
+    detail.push_str(&format!(
+        "Installing {}, plus a Python if uv has none; less if uv has them cached already. \
+         Nothing has been downloaded yet. On the command line: `mold workers sync {}`.",
+        envs::WHAT_IT_DOWNLOADS,
+        workers.join(" ")
+    ));
+    (headline, detail)
+}
+
+/// What the install thread tells the UI.
+#[derive(Debug)]
+pub enum InstallEvent {
+    /// A line of uv's output, for the status bar.
+    Line { worker: String, line: String },
+    /// Every install ended well, or the first that did not, and why
+    /// ([`envs::CANCELLED`] after [`EnvInstall::cancel`]).
+    Done(Result<(), String>),
+}
+
+/// Worker environments installing, one after another, on their own thread.
+#[derive(Debug)]
+pub struct EnvInstall {
+    cancel: Arc<AtomicBool>,
+    events: Option<Receiver<InstallEvent>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl EnvInstall {
+    /// Install each of `installs` with `uv`, in order, stopping at the first failure.
+    pub fn start(installs: Vec<Install>, uv: PathBuf) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let flag = cancel.clone();
+        let thread = std::thread::Builder::new()
+            .name("mold-install".into())
+            .spawn(move || {
+                let mut result = Ok(());
+                for i in &installs {
+                    let lines = tx.clone();
+                    let mut log = |line: &str| {
+                        let _ = lines.send(InstallEvent::Line {
+                            worker: i.worker.clone(),
+                            line: line.to_string(),
+                        });
+                    };
+                    if let Err(e) = i.run_cancellable(&uv, false, &mut log, &flag) {
+                        result = Err(if e == envs::CANCELLED {
+                            e
+                        } else {
+                            format!("installing `{}`: {e}", i.worker)
+                        });
+                        break;
+                    }
+                }
+                let _ = tx.send(InstallEvent::Done(result));
+            })
+            .expect("spawning the install thread");
+        Self {
+            cancel,
+            events: Some(rx),
+            thread: Some(thread),
+        }
+    }
+
+    /// The events, once: the UI takes them to pump them.
+    pub fn take_events(&mut self) -> Option<Receiver<InstallEvent>> {
+        self.events.take()
+    }
+
+    /// Stop: uv is killed and the half-built environment removed. Returns at once.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for EnvInstall {
+    /// Closing the app mid-install must not leave uv running or a half-built
+    /// environment behind: cancel, then wait for the thread, which cleans up.
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// What the cook thread tells the UI.
