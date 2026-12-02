@@ -28,6 +28,12 @@ inputs = { ligands = "each.ligands", receptor = "receptor.structure" }
 worker = "mock-cofold"
 samples = 2
 seed = 7
+# The ATP site of 4WKQ: the centroid of the crystal ligand's 31 heavy atoms
+# (fixtures/egfr/reference_ligand.sdf). A ligand embedded from SMILES sits at the
+# origin, ~180 Å from this receptor, so the worker has to be told where the pocket
+# is - mock-cofold is a stand-in for a co-folding model, not a docking program, and
+# it will not guess a binding site.
+pocket = [1.46, 194.21, 20.41]
 
 [node.each]
 kind = "split_ligands"

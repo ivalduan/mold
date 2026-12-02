@@ -44,6 +44,7 @@ run, through `mold-session`).
 ```sh
 scripts/demo.ps1 [-SelfTest] [-Mock] [-NoDxc] [-NoLaunch]   # PowerShell: the demo from a fresh clone (CONTRIBUTING.md)
 cargo run -p mold-app --release -- crates/cli/tests/fixtures/egfr_mock_cofold.toml
+cargo run -p mold-app --release -- crates/app/demo/all_node_kinds.toml   # every registered kind in one graph (needs `mold workers sync rdkit`)
 cargo run -p mold-app --release -- --self-test [recipe.toml]   # exits 0 on success; runs the graph too
 ```
 `--workers DIR` points at worker manifests (default as `mold`: `$MOLD_WORKERS`, else the

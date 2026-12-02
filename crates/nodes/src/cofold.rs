@@ -72,6 +72,34 @@ impl CoFold {
     }
 }
 
+/// The `pocket` parameter as three coordinates, or `None` when it is left empty.
+/// A list of any other length is a mistake worth naming, not something to ignore.
+fn pocket(params: &mold_graph::Params) -> Result<Option<[f64; 3]>, NodeError> {
+    let list = params.list("pocket")?;
+    if list.is_empty() {
+        return Ok(None);
+    }
+    let mut out = [0.0; 3];
+    if list.len() != 3 {
+        return Err(NodeError::msg(format!(
+            "`pocket` is a binding site as [x, y, z]; this one has {} value(s)",
+            list.len()
+        )));
+    }
+    for (slot, v) in out.iter_mut().zip(list) {
+        *slot = match v {
+            mold_graph::ParamValue::Float(f) => *f,
+            mold_graph::ParamValue::Int(i) => *i as f64,
+            other => {
+                return Err(NodeError::msg(format!(
+                    "`pocket` holds {other:?}; a binding site is three numbers"
+                )));
+            }
+        };
+    }
+    Ok(Some(out))
+}
+
 /// The one ligand of this item, and the receptor behind it.
 fn inputs<'a>(ctx: &'a CommandContext<'a>) -> Result<(&'a LigandSet, Arc<Arena>), NodeError> {
     let ligands: &LigandSet = ctx.inputs.one_as("ligands")?;
@@ -160,6 +188,11 @@ impl Processor for CoFold {
             )
             .param(ParamSpec::new("samples", 5i64).doc("poses per ligand"))
             .param(ParamSpec::new("seed", 0i64).doc("sampling seed"))
+            .param(
+                ParamSpec::new("pocket", mold_graph::ParamValue::List(Vec::new())).doc(
+                    "binding site as [x, y, z] in the receptor's frame; empty lets the                      worker decide. A co-folding model finds the site itself and ignores                      it; a docking worker and `mock-cofold` need it",
+                ),
+            )
     }
 
     /// What the worker's manifest declares (a GPU worker asks for a GPU).
@@ -193,13 +226,19 @@ impl Processor for CoFold {
                 .map_err(|e| NodeError::msg(format!("cannot write {MSA}: {e}")))?;
         }
 
+        let mut params = serde_json::json!({
+            "samples": ctx.params.int("samples")?,
+            "seed": ctx.params.int("seed")?,
+        });
+        // Only when set: an absent `pocket` must not change the bytes of a job spec
+        // that worked before, and so must not change its cache key.
+        if let Some(p) = pocket(ctx.params)? {
+            params["pocket"] = serde_json::json!(p);
+        }
         let mut spec = JobSpec::new(ctx.item.to_string())
             .input("ligands", LIGANDS)
             .input("receptor", RECEPTOR)
-            .params(serde_json::json!({
-                "samples": ctx.params.int("samples")?,
-                "seed": ctx.params.int("seed")?,
-            }));
+            .params(params);
         if msa.is_some() {
             spec = spec.input("msa", MSA);
         }

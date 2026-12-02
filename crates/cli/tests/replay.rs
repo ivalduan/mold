@@ -101,17 +101,33 @@ fn the_cli_replays_the_fixture_recipe_on_the_mock_worker() {
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines.len(), 1 + SAMPLES, "a header and one row per pose");
     assert!(lines[0].starts_with("pose_id,ligand_id,model_rank,plddt,"));
+    let mut passed = 0;
     for (i, line) in lines[1..].iter().enumerate() {
         let cells: Vec<&str> = line.split(',').collect();
         assert_eq!(cells[0], i.to_string(), "pose_id is the row number");
         assert_eq!(cells[1], "4WKQ_IRE", "the SDF record's title");
         // The gate judged it, and the co-fold scores survived: `plddt` and
-        // `clash_count` are both filled in (the mock's jitter fails the ligand
-        // geometry, so `gate_pass` is false — see crates/nodes/CLAUDE.md).
+        // `clash_count` are both filled in.
         assert!(!cells[3].is_empty(), "plddt: {line}");
-        assert_eq!(cells[7], "0", "clash_count: {line}");
-        assert_eq!(cells[12], "false", "gate_pass: {line}");
+        cells[7]
+            .parse::<u32>()
+            .unwrap_or_else(|_| panic!("clash_count is a number: {line}"));
+        assert!(
+            cells[12] == "true" || cells[12] == "false",
+            "gate_pass is a verdict: {line}"
+        );
+        passed += u32::from(cells[12] == "true");
     }
+    // The mock places a pose as a **rigid** move of the ligand, so its chemistry is
+    // always valid and the gate is judging where the pose sits. A column that was
+    // entirely `fail` would mean the placement had regressed to deforming the
+    // ligand, which is what this fixture is here to catch
+    // (`workers/mock-cofold/src/place.rs`).
+    assert!(
+        passed > 0,
+        "a rigidly placed pose can pass the gate:
+{csv}"
+    );
 
     let sdf = std::fs::read_to_string(out_dir.join("gate.poses.sdf")).unwrap();
     assert_eq!(sdf.matches("$$$$").count(), SAMPLES, "one record per pose");
