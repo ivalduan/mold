@@ -68,7 +68,7 @@ def find_vina() -> Path:
     found = shutil.which("vina")
     if found:
         return Path(found)
-    tried.append(f"`vina` on PATH")
+    tried.append("`vina` on PATH")
     raise VinaMissing(
         "no AutoDock Vina executable found. Mold's `uv` environment carries only the "
         "Python side (meeko, RDKit, gemmi): Vina itself is the official upstream "
