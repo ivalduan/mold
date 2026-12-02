@@ -3,8 +3,22 @@
 //!
 //! Reads a `JobSpec` on stdin (run directory = the working directory) and, for each
 //! ligand record in `inputs.ligands` (an SDF), emits `samples` `pose` events with
-//! seeded, plausible scores, writing each pose (the ligand, jittered) to
-//! `poses/lig<i>_s<k>.cif`. Then `finished`.
+//! seeded, plausible scores, writing each pose to `poses/lig<i>_s<k>.cif`. Then
+//! `finished`.
+//!
+//! **A pose is the ligand moved as a rigid body** ([`mold_mock_cofold::place`]):
+//! bond lengths, angles and ring flatness come through untouched, so the Pose Gate
+//! judges the placement rather than the chemistry. Where it is placed:
+//!
+//! 1. the `pocket` param, if given;
+//! 2. else the ligand's own position, if it already touches `inputs.receptor` (a
+//!    crystal pose, perturbed);
+//! 3. else, with a receptor present but the ligand nowhere near it, the job
+//!    **fails**, naming `pocket`. A ligand embedded from SMILES sits at the origin,
+//!    and a pose 180 Å from the protein is not a prediction.
+//!
+//! With no `receptor` input at all (the protocol tests) the ligand keeps its place
+//! and no fit is computed.
 //!
 //! Params (all optional):
 //!
@@ -14,6 +28,9 @@
 //! | `seed` | 0 | mixed into every score and coordinate |
 //! | `delay_ms` | 0 | sleep before each pose |
 //! | `write_files` | true | write pose files (else `cif_path` names a file that does not exist) |
+//! | `pocket` | none | `[x, y, z]`: where the pose's centroid goes, in the receptor's frame |
+//! | `pocket_jitter` | 1.5 | Å, the largest centroid offset from `pocket` |
+//! | `placement_tries` | 24 | rigid placements tried before the least bad one is kept |
 //! | `fail` | none | failure injection, see below |
 //! | `fail_after` | 1 | poses emitted before the failure (0 = before any event) |
 //! | `gate` | none | a file (relative to the run directory) to wait for before pose `gate_after` |
@@ -43,8 +60,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use mold_jobs::protocol::{JobSpec, JobStatus, LogLevel, WorkerEvent};
+use mold_mock_cofold::place::{self, Placement};
 use mold_mock_cofold::{Rng, pose_path, scores};
-use mold_mol::Arena;
+use mold_mol::{Arena, Element, LoadOptions, PoseId};
 
 /// Run as the grandchild in the `orphan` and `linger` modes.
 const SLEEP_FOREVER: &str = "--sleep-forever";
@@ -89,6 +107,9 @@ struct Params {
     seed: u64,
     delay: Duration,
     write_files: bool,
+    /// Where a pose's centroid goes. `None`: decided from the receptor (module docs).
+    pocket: Option<[f64; 3]>,
+    placement: Placement,
     fail: Option<String>,
     fail_after: u32,
     gate: Option<String>,
@@ -103,6 +124,10 @@ impl Params {
                 .as_u64()
                 .ok_or(format!("param `{k}` must be a non-negative integer")),
         };
+        let float = |k: &str, d: f64| match v.get(k) {
+            None => Ok(d),
+            Some(x) => x.as_f64().ok_or(format!("param `{k}` must be a number")),
+        };
         Ok(Self {
             samples: int("samples", 5)? as u32,
             seed: int("seed", 0)?,
@@ -110,6 +135,26 @@ impl Params {
             write_files: match v.get("write_files") {
                 None => true,
                 Some(x) => x.as_bool().ok_or("param `write_files` must be a boolean")?,
+            },
+            pocket: match v.get("pocket") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(x) => {
+                    let a = x
+                        .as_array()
+                        .ok_or("param `pocket` must be [x, y, z]")?
+                        .iter()
+                        .map(|n| n.as_f64().ok_or("param `pocket` must hold three numbers"))
+                        .collect::<Result<Vec<f64>, _>>()?;
+                    let [x, y, z]: [f64; 3] = a
+                        .try_into()
+                        .map_err(|_| "param `pocket` must hold exactly three numbers")?;
+                    Some([x, y, z])
+                }
+            },
+            placement: Placement {
+                jitter: float("pocket_jitter", Placement::default().jitter)?,
+                tries: int("placement_tries", u64::from(Placement::default().tries))? as u32,
+                ..Placement::default()
             },
             fail: match v.get("fail") {
                 None | Some(serde_json::Value::Null) => None,
@@ -181,6 +226,17 @@ fn run<W: Write>(spec: &JobSpec, out: &mut Out<W>) -> Result<(), String> {
     if ligands.is_empty() {
         return Err(format!("no ligand records in {}", lig_path.display()));
     }
+    // The receptor, if the caller staged one: heavy atoms only, in a grid for the
+    // placement search. A worker test that passes no receptor gets `None` and the
+    // ligand keeps its place.
+    let receptor = match spec.inputs.get("receptor") {
+        None => None,
+        Some(rel) => Some(read_receptor(&dir.join(rel), &p.placement)?),
+    };
+    let anchors = ligands
+        .iter()
+        .map(|&lig| anchor_for(&arena, lig, p.pocket, receptor.as_ref(), &p.placement))
+        .collect::<Result<Vec<_>, String>>()?;
     let total = ligands.len() as u32 * p.samples;
     let job_id = spec.job_id.clone();
     // `fail_after = 0`: before the first event. For `orphan`, the runner then sees no
@@ -215,7 +271,14 @@ fn run<W: Write>(spec: &JobSpec, out: &mut Out<W>) -> Result<(), String> {
             let rel = PathBuf::from(pose_path(i, k));
             if p.write_files {
                 let mut rng = Rng::new(p.seed ^ 0x5EED, i as u64, u64::from(k));
-                write_pose(&arena, lig, &mut rng, &dir.join(&rel))?;
+                write_pose(
+                    &arena,
+                    lig,
+                    anchors[i],
+                    receptor.as_ref(),
+                    &mut rng,
+                    &dir.join(&rel),
+                )?;
             }
             out.emit(WorkerEvent::Pose {
                 job_id: job_id.clone(),
@@ -309,26 +372,129 @@ fn sleep_forever() -> ! {
     }
 }
 
-/// The ligand with every atom jittered by up to 0.3 Å, as mmCIF.
+/// The receptor's heavy atoms, indexed for the placement search.
+fn read_receptor(path: &Path, cfg: &Placement) -> Result<place::Receptor, String> {
+    let mut arena = Arena::new();
+    let poses = mold_mol::io::read_file(&mut arena, path, &LoadOptions::default())
+        .map_err(|e| format!("cannot read the receptor {}: {e}", path.display()))?;
+    let first = *poses.first().ok_or("the receptor file holds no pose")?;
+    let range = arena
+        .pose(first)
+        .ok_or("the receptor file holds no pose")?
+        .atoms
+        .clone();
+    let points: Vec<[f64; 3]> = range
+        .filter(|&i| arena.elements()[i] != Element::H)
+        .map(|i| arena.positions()[i].map(f64::from))
+        .collect();
+    Ok(place::Receptor::new(&points, cfg.contact_distance))
+}
+
+/// A ligand pose's heavy atoms, in `f64`.
+fn heavy(arena: &Arena, lig: PoseId) -> Vec<[f64; 3]> {
+    let Some(p) = arena.pose(lig) else {
+        return Vec::new();
+    };
+    p.atoms
+        .clone()
+        .filter(|&i| arena.elements()[i] != Element::H)
+        .map(|i| arena.positions()[i].map(f64::from))
+        .collect()
+}
+
+/// Where this ligand's poses go, and how freely they may move.
+#[derive(Debug, Clone, Copy)]
+struct Site {
+    anchor: [f64; 3],
+    placement: Placement,
+}
+
+/// Where this ligand's poses go (see the module docs): the `pocket` param, else the
+/// ligand's own place when it already touches the receptor, else an error.
+///
+/// The two cases move differently. A ligand **put into a pocket** has no orientation
+/// worth keeping, so it is dropped in at a uniformly random one and the search looks
+/// for a fit. A ligand **already bound** is perturbed — a small shift and a small
+/// turn — because re-orienting it inside a closed cleft only produces clashes, and
+/// because a perturbed crystal pose is what the fixtures mean by a mock pose.
+fn anchor_for(
+    arena: &Arena,
+    lig: PoseId,
+    pocket: Option<[f64; 3]>,
+    receptor: Option<&place::Receptor>,
+    cfg: &Placement,
+) -> Result<Site, String> {
+    if let Some(anchor) = pocket {
+        return Ok(Site {
+            anchor,
+            placement: *cfg,
+        });
+    }
+    let atoms = all_positions(arena, lig);
+    let own = place::centroid(&atoms);
+    let perturb = Site {
+        anchor: own,
+        placement: Placement {
+            // The caller's thresholds, the perturbation's motion.
+            jitter: Placement::perturbation().jitter,
+            rotation_limit: Placement::perturbation().rotation_limit,
+            ..*cfg
+        },
+    };
+    let Some(receptor) = receptor.filter(|r| !r.is_empty()) else {
+        return Ok(perturb);
+    };
+    if receptor.fit(&heavy(arena, lig), cfg).contacts > 0 {
+        return Ok(perturb);
+    }
+    Err(format!(
+        "the ligand is nowhere near the receptor (no heavy atom within {:.1} Å), so          there is no pose to make: set the `pocket` param to the binding site, as          [x, y, z] in the receptor's frame. A ligand embedded from SMILES sits at the          origin, which is why this is an error and not a guess.",
+        cfg.contact_distance
+    ))
+}
+
+/// Every atom of a pose (hydrogens included: they are written out).
+fn all_positions(arena: &Arena, lig: PoseId) -> Vec<[f64; 3]> {
+    let Some(p) = arena.pose(lig) else {
+        return Vec::new();
+    };
+    p.atoms
+        .clone()
+        .map(|i| arena.positions()[i].map(f64::from))
+        .collect()
+}
+
+/// The ligand placed rigidly at `anchor`, as mmCIF. Internal geometry is untouched:
+/// only the pose's position and orientation change.
 fn write_pose(
     arena: &Arena,
-    lig: mold_mol::PoseId,
+    lig: PoseId,
+    site: Site,
+    receptor: Option<&place::Receptor>,
     rng: &mut Rng,
     path: &Path,
 ) -> Result<(), String> {
     let mut a = Arena::new();
     let p = arena.pose(lig).ok_or("ligand pose missing")?;
+    // The placement search scores heavy atoms, but every atom moves with them, so
+    // the rigid transform is drawn once over the whole pose.
+    let moved = place::place(
+        &all_positions(arena, lig),
+        site.anchor,
+        rng,
+        &site.placement,
+        receptor,
+    )
+    .0;
     // Copy the pose into a fresh arena so each sample is written on its own.
     let mut b = a.begin_pose(p.name.clone());
     b.add_chain("L");
     b.add_residue("LIG", 1, None, true);
-    for i in p.atoms.clone() {
-        let [x, y, z] = arena.positions()[i];
-        let j = |v: f32, r: &mut Rng| v + (0.6 * r.unit() - 0.3) as f32;
+    for (slot, i) in p.atoms.clone().enumerate() {
         b.add_atom(mold_mol::AtomRecord {
             name: arena.atom_names()[i],
             element: arena.elements()[i],
-            position: [j(x, rng), j(y, rng), j(z, rng)],
+            position: moved[slot].map(|v| v as f32),
             b_factor: 0.0,
             occupancy: 1.0,
             formal_charge: arena.formal_charges()[i],

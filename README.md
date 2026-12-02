@@ -6,7 +6,7 @@
 
 ![The Mold app: node graph, 3D view and pose table](docs/images/app.jpg)
 
-*The app on the 300-pose demo recipe. Left: the node graph, each node showing its typed ports, its parameters and whether it was cooked or came from cache. Right: the 3D view over the shared receptor and the pose table, linked by one selection. 299 of these 300 poses read `fail` in the gate, and correctly so: the mock worker makes a pose by jittering every atom of the input ligand by up to 0.3 Å independently, which stretches bonds past the gate's ±25 % tolerance. The placement checks — clashes, distance to the protein, volume overlap — all pass. Real poses await a real worker.*
+*The app on the 300-pose demo recipe. Left: the node graph, each node showing its typed ports, its parameters and whether it was cooked or came from cache. Right: the 3D view over the shared receptor and the pose table, linked by one selection. 184 of these 300 poses pass the gate and 116 fail on clashes. The mock worker moves the ligand as a rigid body, so the chemistry it was given survives and the gate is judging where each pose sits — which is what a pose gate is for. Real poses still await a real worker.*
 
 ## What works today
 

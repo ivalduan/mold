@@ -215,57 +215,83 @@ fn the_fixture_graph_cooks_end_to_end_on_the_mock_worker() {
 
     // The gate: every pose judged, the co-fold scores still beside the verdict.
     //
-    // Every mock pose fails on **ligand** geometry, and that is the right answer: the
-    // mock jitters each coordinate independently by up to 0.3 Å, which stretches bonds
-    // well past the ±25% the gate allows. The protein checks are happy (`clash_count`
-    // 0: the pose is still in the pocket), which is what this graph is here to show.
-    // `the_gate_parameters_reach_geom` below loosens the ligand thresholds and the
-    // same poses pass.
+    // The mock moves the ligand as a **rigid body** (`workers/mock-cofold/src/place.rs`),
+    // so the chemistry it was given comes through untouched and the gate is judging
+    // where each pose sits. Some poses are drawn sloppily and clash; others sit
+    // cleanly in the pocket and pass. A column that was entirely one verdict would
+    // mean the sampler had stopped varying, or had gone back to deforming the ligand.
     let rows = gate_rows(&items);
     assert_eq!(rows.len(), 2);
+    let mut passed = 0;
     for item in &rows {
         assert_eq!(item.len(), SAMPLES as usize);
         for row in item {
             assert!(row.plddt.is_some(), "the co-fold scores survive the gate");
-            assert_eq!(row.clash_count, Some(0), "no protein clash: {row:?}");
-            assert_eq!(row.gate_pass, Some(false), "jittered bonds: {row:?}");
+            assert!(
+                row.clash_count.is_some(),
+                "the gate counted clashes: {row:?}"
+            );
+            assert!(row.gate_pass.is_some(), "the gate judged it: {row:?}");
+            passed += u32::from(row.gate_pass == Some(true));
         }
     }
+    assert!(
+        passed > 0,
+        "a rigidly placed pose can pass the gate: {rows:#?}"
+    );
 
     // The gate's `PoseSet` output is the same poses with the judged table.
     let gated = items.items(&id("gate"))[0].result.as_ref().unwrap();
     let set: &PoseSet = gated.get("poses").unwrap().downcast_ref().unwrap();
     assert_eq!(set.len(), SAMPLES as usize, "no pose is dropped");
+    let Some(&mold_graph::AttrValue::Int(attr)) = gated.attrs.get("gate_pass") else {
+        panic!("the item reports how many poses passed");
+    };
+    let judged = gate_rows(&items)[0]
+        .iter()
+        .filter(|r| r.gate_pass == Some(true))
+        .count();
     assert_eq!(
-        gated.attrs.get("gate_pass"),
-        Some(&mold_graph::AttrValue::Int(0))
+        attr as usize, judged,
+        "the attribute counts the passing rows"
     );
     assert_eq!(gated.get("table").unwrap().ty(), PortType::Table);
 }
 
-/// Every `GateConfig` field is a parameter, and the parameters reach `geom`: with the
-/// ligand thresholds opened up far enough for the mock's jitter, the same poses pass.
+/// Every `GateConfig` field is a parameter, and the parameters reach `geom`: a
+/// threshold no pose can meet turns every verdict to false, and the default one does
+/// not.
 #[test]
 fn the_gate_parameters_reach_geom() {
     let tmp = common::TempDir::new("params");
     let reg = registry();
     let mut g = fixture_graph(&reg, tmp.path());
+    // A threshold no pose can meet: the ligand must come within 0.01 Å of the
+    // protein. Every verdict must flip to false, whatever the sampler drew — which
+    // is the point of the test, that the node's parameters reach `geom`'s kernels.
     let gate = g.nodes.get_mut(&id("gate")).unwrap();
-    for (name, value) in [
-        ("bond_length_tolerance", 1.0),
-        ("bond_angle_tolerance", 1.0),
-        ("aromatic_flatness_threshold", 1.5),
-        ("internal_clash_ratio", 0.1),
-    ] {
-        gate.params.set(name, value);
-    }
+    gate.params.set("max_distance_to_protein", 0.01);
     let items = engine(&reg, tmp.path(), Arc::new(MemoryCache::new()), &g)
         .cook(&g, &[])
         .unwrap();
     assert_eq!(items.count(&id("gate"), ItemState::Cooked), 2);
     for item in gate_rows(&items) {
-        assert!(item.iter().all(|r| r.gate_pass == Some(true)), "{item:#?}");
+        assert!(item.iter().all(|r| r.gate_pass == Some(false)), "{item:#?}");
     }
+
+    // And the other way: the same graph with the default thresholds judges the same
+    // poses on their merits, so some of them pass.
+    let mut g = fixture_graph(&reg, tmp.path());
+    g.nodes.get_mut(&id("gate")).unwrap();
+    let items = engine(&reg, tmp.path(), Arc::new(MemoryCache::new()), &g)
+        .cook(&g, &[])
+        .unwrap();
+    let passed: usize = gate_rows(&items)
+        .iter()
+        .flatten()
+        .filter(|r| r.gate_pass == Some(true))
+        .count();
+    assert!(passed > 0, "the default thresholds are not the strict ones");
 }
 
 // ---- Dirtying -----------------------------------------------------------------------
@@ -407,9 +433,11 @@ fn a_second_process_finds_the_whole_graph_in_the_run_directory() {
     for item in &rows {
         assert_eq!(item.len(), SAMPLES as usize);
         // Decoded, not re-cooked: the verdict, the clash count and the worker's
-        // scores all came back out of the entry on disk.
-        assert!(item.iter().all(|r| r.gate_pass == Some(false)));
-        assert!(item.iter().all(|r| r.clash_count == Some(0)));
+        // scores all came back out of the entry on disk. Which verdict each pose got
+        // is the sampler's business (`the_fixture_graph_cooks_end_to_end_on_the_mock_worker`);
+        // what matters here is that all three survived the round trip.
+        assert!(item.iter().all(|r| r.gate_pass.is_some()));
+        assert!(item.iter().all(|r| r.clash_count.is_some()));
         assert!(item.iter().all(|r| r.plddt.is_some()));
     }
     let set: &PoseSet = items.items(&id("gate"))[0]

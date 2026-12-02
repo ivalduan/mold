@@ -3,6 +3,7 @@
 //! in-process and through the worker must give identical results).
 
 pub mod double;
+pub mod place;
 
 use std::collections::BTreeMap;
 
