@@ -143,12 +143,39 @@ def test_the_receptor_preps_with_csx_797_and_never_asks_the_network(run_dir, mon
     assert any(line[17:20].strip() == "CSX" for line in atoms), (
         "CSX 797 lines the pocket; a rigid receptor without it has a hole in the wall"
     )
-    # Every histidine survives: `HIS` lives in meeko's `ambiguous` map and not in
-    # `residue_templates`, and reading only the latter deleted all seven of them.
-    assert sum(1 for line in atoms if line[17:20].strip() == "HIS") > 0
     # AutoDock types and polar hydrogens, which is what Vina reads.
     types = {line[77:79].strip() for line in atoms}
     assert {"A", "C", "N", "OA", "HD"} <= types, types
+
+
+def test_prep_does_not_silently_delete_the_receptors_histidines(run_dir, monkeypatch):
+    """A regression test, and **not** a pedantic name check — do not delete it.
+
+    The "has meeko a template for this residue?" guard is what keeps preparation off
+    the network, and its first version read only `templates.residue_templates`. `HIS`
+    is not in there: meeko keeps it in the `ambiguous` map, because a histidine
+    resolves to one of HIE/HID/HIP. So the guard handed **every histidine in the
+    receptor** to meeko as "delete this one". The EGFR fixture has seven.
+
+    Nothing downstream would have caught it. The poses would still have been
+    chemically valid molecules sitting in the right pocket, and the pose gate checks
+    geometry — bond lengths, clashes, ring planarity — not whether the receptor still
+    has the residues that make it a kinase. The scores would just have been wrong, and
+    plausibly wrong, which is worse.
+    """
+    monkeypatch.chdir(run_dir)
+    rec = prepare.read_receptor(Path("receptor.cif"))
+    wanted = {key for key, (name, _) in rec.residues.items() if name == "HIS"}
+    assert len(wanted) == 7, f"the 4WKQ fixture has seven histidines, found {len(wanted)}"
+
+    box = prepare.Box(centre=tuple(POCKET), size=(22.5, 22.5, 22.5))
+    rigid = prepare.prepare_receptor(rec, Path("receptor.pdbqt"), box)
+    kept = {
+        f"{line[21]}:{int(line[22:26])}{line[26].strip()}"
+        for line in rigid.pdbqt.read_text(encoding="utf-8").splitlines()
+        if line.startswith(("ATOM", "HETATM")) and line[17:20].strip() == "HIS"
+    }
+    assert kept == wanted, f"histidines lost in preparation: {sorted(wanted - kept)}"
 
 
 def test_a_residue_with_no_template_in_the_box_fails_instead_of_downloading_it(
