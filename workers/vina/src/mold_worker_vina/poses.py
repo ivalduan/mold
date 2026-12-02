@@ -1,0 +1,143 @@
+"""Vina's output PDBQT back to one mmCIF per pose.
+
+The co-fold node reads each pose file into the arena and takes the bonds from the
+ligand it was folded from, so it **refuses a pose whose atoms are not the input
+ligand's, in the input's order** (`crates/nodes/src/cofold.rs`, `append_predicted`).
+That is the contract this module exists to keep.
+
+PDBQT is a lossy intermediate: meeko merges nonpolar hydrogens into their parent
+carbon, so the docked file holds fewer atoms than the ligand. meeko reconstructs the
+whole molecule from the `REMARK SMILES` it wrote into the PDBQT, hydrogens included —
+but in the SMILES' atom order, not the SD file's. One RDKit substructure match between
+the two puts it back: the molecules are the same graph, so the match exists, and where
+it is ambiguous the ambiguity is a symmetry of the molecule and the atoms it swaps are
+interchangeable by definition.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import gemmi
+import numpy as np
+from rdkit import Chem
+
+
+class PoseError(RuntimeError):
+    """Vina's output could not be turned into poses. Fails the job."""
+
+
+@dataclass
+class Pose:
+    """One docked mode: coordinates in the input ligand's atom order, and its scores."""
+
+    index: int
+    positions: np.ndarray
+    scores: dict[str, float]
+
+
+def read_poses(out_pdbqt: Path, ligand: Chem.Mol) -> list[Pose]:
+    """Every mode in `out_pdbqt`, in Vina's order (best affinity first)."""
+    from meeko import PDBQTMolecule, RDKitMolCreate
+
+    try:
+        docked = PDBQTMolecule.from_file(str(out_pdbqt), skip_typing=True)
+    except Exception as e:
+        raise PoseError(f"cannot read vina's output {out_pdbqt.name}: {e}") from None
+    try:
+        rebuilt = RDKitMolCreate.from_pdbqt_mol(docked, only_cluster_leads=False)
+    except Exception as e:
+        raise PoseError(f"meeko could not rebuild the docked molecule: {e}") from None
+    rebuilt = [m for m in rebuilt if m is not None]
+    if not rebuilt:
+        raise PoseError("meeko rebuilt no molecule from vina's output")
+    if len(rebuilt) > 1:
+        raise PoseError(
+            f"vina's output holds {len(rebuilt)} molecules; one ligand was docked"
+        )
+    mol = rebuilt[0]
+    match = mol.GetSubstructMatch(ligand)
+    if len(match) != ligand.GetNumAtoms():
+        raise PoseError(
+            f"the docked molecule ({mol.GetNumAtoms()} atoms) does not match the input "
+            f"ligand ({ligand.GetNumAtoms()} atoms): meeko changed the molecule, so the "
+            "poses cannot be attributed to the ligand's atoms"
+        )
+    order = list(match)
+    data = docked._pose_data
+    energies = list(data.get("free_energies") or [])
+    poses: list[Pose] = []
+    for i in range(mol.GetNumConformers()):
+        positions = mol.GetConformer(i).GetPositions()[order]
+        scores = {}
+        if i < len(energies) and energies[i] is not None:
+            scores["vina_kcal"] = float(energies[i])
+        poses.append(Pose(index=i, positions=positions, scores=scores))
+    if not poses:
+        raise PoseError("vina's output holds no pose")
+    _add_rmsd(poses)
+    return poses
+
+
+def _add_rmsd(poses: list[Pose]) -> None:
+    """Vina's own `dist from best mode` columns, recomputed from the coordinates.
+
+    Vina prints them in its table and they are cheap here: a lower bound (each atom to
+    the nearest atom of the best mode) and an upper bound (atom to the same atom). The
+    best mode's are 0 by construction.
+    """
+    best = poses[0].positions
+    for pose in poses:
+        p = pose.positions
+        upper = float(np.sqrt(((p - best) ** 2).sum(axis=1).mean()))
+        d = np.linalg.norm(p[:, None, :] - best[None, :, :], axis=2)
+        lower = float(np.sqrt((d.min(axis=1) ** 2).mean()))
+        pose.scores["vina_rmsd_lb"] = round(lower, 4)
+        pose.scores["vina_rmsd_ub"] = round(upper, 4)
+
+
+def write_cif(ligand: Chem.Mol, positions: np.ndarray, name: str, path: Path) -> None:
+    """One pose as mmCIF: a single model, one `LIG` residue in chain `L`.
+
+    The same shape `mock-cofold` writes, so the co-fold node reads both the same way.
+    Atom order and elements are the input ligand's, which is what the node checks.
+    """
+    if len(positions) != ligand.GetNumAtoms():
+        raise PoseError(
+            f"{len(positions)} coordinates for {ligand.GetNumAtoms()} ligand atoms"
+        )
+    st = gemmi.Structure()
+    st.name = name[:78] or "pose"
+    st.spacegroup_hm = "P 1"
+    model = gemmi.Model("1")
+    chain = gemmi.Chain("L")
+    residue = gemmi.Residue()
+    residue.name = "LIG"
+    residue.seqid = gemmi.SeqId(1, " ")
+    residue.het_flag = "H"
+    counts: dict[str, int] = {}
+    for i, atom in enumerate(ligand.GetAtoms()):
+        symbol = atom.GetSymbol()
+        counts[symbol] = counts.get(symbol, 0) + 1
+        a = gemmi.Atom()
+        a.name = f"{symbol.upper()}{counts[symbol]}"[:4]
+        a.element = gemmi.Element(symbol)
+        a.pos = gemmi.Position(*(float(v) for v in positions[i]))
+        a.occ = 1.0
+        a.b_iso = 0.0
+        a.charge = atom.GetFormalCharge()
+        residue.add_atom(a)
+    chain.add_residue(residue)
+    model.add_chain(chain)
+    st.add_model(model)
+    st.setup_entities()
+    # gemmi names a non-polymer entity after its residue (`LIG!`); the fixtures' own
+    # mmCIF uses plain numbers, so match them.
+    for i, entity in enumerate(st.entities, start=1):
+        entity.name = str(i)
+    # gemmi's own writer opens the file in text mode, which would emit CRLF on Windows;
+    # serialise to a string and write it with LF, as `fixtures/scripts` does.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(st.make_mmcif_document().as_string())
