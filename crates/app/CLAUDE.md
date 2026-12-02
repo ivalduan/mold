@@ -137,14 +137,23 @@ nearest `workers/` above the executable).
   table → table alone; anything else says why in the status bar (`mold run` writes it
   to a file). Replacing the graph clears both panels.
 - **One selection bus, pose-table ids on it.** The app owns the `SelectionHub`; the
-  table and the 3D view connect to it. The 3D view maps through its `PoseView`: one
-  selected row → that pose alone over the receptor (`ShowOnly`); none → all poses;
-  several → all poses, because the render host can show one pose or all (a "show these
-  poses" message is a `render` follow-up). The camera stays put: `Msg::Fit` frames every
-  drawn layer, the shared receptor included, so it cannot frame one pose ("fit this
-  pose" is another `render` follow-up). A 3D pick selects the pick's row (checked by
-  hand 2026-11-30: a ligand click selected row 51 and scrolled the table to it);
-  picking the receptor selects nothing.
+  table and the 3D view connect to it. The 3D view maps through its `PoseView`.
+- **Another panel selects poses → the 3D view shows and frames them** (2026-12-02,
+  with render's `Msg::ShowPoses` / `Msg::FitPoses`). One row or several, the same:
+  exactly those poses are drawn, plus the receptor (so presets that draw it per pose,
+  like Complex, keep it), and the camera snaps onto their ligands together, keeping
+  its viewing direction, with ~6 Å of pocket around them (render's `focus.rs`).
+  Several are framed as their union, however many: poses docked in one pocket make a
+  pocket-sized union, so a big selection does not throw the camera away (a plot
+  should publish a brushed set when the brush ends, not on every move, or the camera
+  follows the brush). Nothing selected → every pose again, the camera stays put. The
+  "Fit" button and View menu item still frame everything drawn (`Msg::Fit`). The clock
+  starts when the selection is delivered to the 3D view (`on_selection`); the
+  self-test's `fit-pose` phase holds it to 100 ms to the re-aimed frame presented.
+- **A 3D pick** re-aims on the picked atom on the render thread, then publishes its
+  row (checked by hand 2026-11-30: a ligand click selected row 51 and scrolled the
+  table to it); the 3D view ignores its own echo, so it does not refit and fight the
+  click. Picking the receptor selects nothing.
 - **Running does not modify the document.** Provenance from a run is not written back
   yet (`mold run --save-provenance` does it headless).
 - **The demo fetches DXC, it does not ship it.** `scripts/demo.ps1` downloads the pinned
@@ -162,8 +171,6 @@ nearest `workers/` above the executable).
   through the render thread's `Ready` event.
 
 ## Not done yet (next PRs)
-- Several selected poses shown together in 3D (needs a `render` message).
-- Framing the selected pose in 3D (needs a `render` "fit this pose" message).
 - A 3D pick → row selection is checked by hand (it works), not in the self-test: a
   synthetic click on a ligand atom can hit the pocket side chains in front of it.
 - Provenance from an in-app run into the saved recipe.

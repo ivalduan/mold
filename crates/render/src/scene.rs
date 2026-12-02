@@ -418,6 +418,28 @@ impl Scene {
         }
     }
 
+    /// Shows exactly `poses` (unknown ones are ignored). Layers scoped to one
+    /// pose ([`PoseScope::Only`]) are drawn regardless.
+    pub fn show_poses(&mut self, poses: &[PoseId]) {
+        let mut changed = false;
+        for (i, v) in self.visible.iter_mut().enumerate() {
+            let shown = poses.iter().any(|p| p.0 as usize == i);
+            changed |= *v != shown;
+            *v = shown;
+        }
+        if changed {
+            self.generation += 1;
+        }
+    }
+
+    /// Bounds of what "fit these poses" frames: the ligands of `poses` (see
+    /// [`focus::focus_bounds`](crate::focus::focus_bounds)), never a shared
+    /// receptor drawn with them, shown or not. `arena` must be the one this
+    /// scene was built from.
+    pub fn focus_bounds(&self, arena: &Arena, poses: &[PoseId]) -> Option<BoundingSphere> {
+        crate::focus::focus_bounds(arena, &self.context.classes, poses)
+    }
+
     /// The pose a global atom index (e.g. a pick) belongs to.
     pub fn pose_of_atom(&self, atom: u32) -> Option<PoseId> {
         pose_index(&self.pose_atoms, atom).map(|i| PoseId(i as u32))

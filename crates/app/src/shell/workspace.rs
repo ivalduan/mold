@@ -952,13 +952,24 @@ impl Workspace {
         (v.is_ready(), v.failure().map(str::to_owned))
     }
 
-    /// Publish a selection as a panel would (the table, a plot).
-    pub(super) fn select_for_test(&mut self, pose: u32, cx: &mut Context<Self>) {
-        let selection = mold_mol::Selection::single(mold_mol::PoseId(pose));
+    /// Publish a selection of table poses as a panel would (the table, a plot).
+    pub(super) fn select_for_test(&mut self, poses: &[u32], cx: &mut Context<Self>) {
+        let selection = mold_mol::Selection {
+            poses: poses.iter().map(|&p| mold_mol::PoseId(p)).collect(),
+            ..Default::default()
+        };
         self.hub.update(cx, |h, cx| {
             let panel = h.register("self-test");
             h.publish(panel, selection, cx);
         });
+    }
+
+    /// Pose fits from now on report their re-aimed frame on the returned channel.
+    pub(super) fn measure_fits(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> std::sync::mpsc::Receiver<mold_render::host::FitReport> {
+        self.viewport.update(cx, |v, _| v.measure_fits())
     }
 
     /// The first node (by id) with an output of type `ty`: what the self-test
@@ -984,6 +995,13 @@ impl Workspace {
             status: self.status.to_string(),
             scene: self.viewport.read(cx).scene_size(),
             focused: self.viewport.read(cx).focused().map(|p| p.0),
+            selected: self
+                .viewport
+                .read(cx)
+                .selected()
+                .iter()
+                .map(|p| p.0)
+                .collect(),
             table_rows: self.table_source.as_ref().map(|(_, rows)| *rows),
             dark: cx.theme().is_dark(),
             canvas_dark: *mold_ui_graph::view::Palette::current(cx)

@@ -26,6 +26,7 @@
 
 mod bonds;
 mod camera;
+pub mod focus;
 mod gpu;
 pub mod hash;
 pub mod host;

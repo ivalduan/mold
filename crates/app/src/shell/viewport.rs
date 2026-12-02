@@ -10,13 +10,14 @@
 
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::*;
 use mold_mol::{Arena, PoseId, Selection};
-use mold_render::host::{Event, Msg, PickReport, RenderHost};
+use mold_render::host::{Event, FitReport, Msg, PickReport, RenderHost};
 use mold_render::{Layer, Look, preset, srgb_hex_to_linear};
 use mold_ui_panels::Publication;
 use mold_ui_panels::view::{Connection, SelectionHub};
@@ -60,8 +61,11 @@ pub struct ViewportPanel {
     /// What the scene is: which node, and the pose mapping when it is poses.
     source: Option<String>,
     poses: Option<PoseView>,
-    /// The table pose shown alone, if one is.
-    focused: Option<PoseId>,
+    /// The table poses another panel selected, shown (over the receptor) and
+    /// framed; empty: every pose is shown.
+    selected: Vec<PoseId>,
+    /// Where pose fits report their re-aimed frame: the self-test measures them.
+    fit_reports: Option<mpsc::Sender<FitReport>>,
     /// The first frame has been presented.
     ready: bool,
     /// Index into `PRESETS`.
@@ -110,7 +114,8 @@ impl ViewportPanel {
             scene: None,
             source: None,
             poses: None,
-            focused: None,
+            selected: Vec::new(),
+            fit_reports: None,
             ready: false,
             preset: COMPLEX,
             background: None,
@@ -128,7 +133,8 @@ impl ViewportPanel {
             scene: None,
             source: None,
             poses: None,
-            focused: None,
+            selected: Vec::new(),
+            fit_reports: None,
             ready: false,
             preset: COMPLEX,
             background: None,
@@ -155,9 +161,25 @@ impl ViewportPanel {
         self.scene.map(|s| (s.atoms, s.poses))
     }
 
-    /// The table pose shown alone, if one is.
+    /// The table pose shown alone, if exactly one is selected.
     pub fn focused(&self) -> Option<PoseId> {
-        self.focused
+        match self.selected.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
+
+    /// The table poses shown (and framed) because another panel selected them.
+    pub fn selected(&self) -> &[PoseId] {
+        &self.selected
+    }
+
+    /// From now on, every pose fit reports its re-aimed frame on the returned
+    /// channel (the self-test's latency check).
+    pub fn measure_fits(&mut self) -> mpsc::Receiver<FitReport> {
+        let (sender, receiver) = mpsc::channel();
+        self.fit_reports = Some(sender);
+        receiver
     }
 
     /// The 3D background the render thread was last given (sRGB 0xRRGGBB).
@@ -206,7 +228,7 @@ impl ViewportPanel {
 
     fn load(&mut self, source: &str, arena: Arc<Arena>, preset: usize) {
         self.source = Some(source.to_string());
-        self.focused = None;
+        self.selected.clear();
         self.scene = None;
         self.preset = preset;
         self.send(Msg::SetLayers(PRESETS[preset].1()));
@@ -220,29 +242,47 @@ impl ViewportPanel {
         cx.notify();
     }
 
-    /// Another panel selected poses. One pose: show it alone (over the receptor). None:
-    /// show every pose again. Several: every pose, since the render host can show one
-    /// pose or all of them (a "show these" message is a `render` follow-up).
+    /// Another panel (the table, a plot) selected poses: show them over the receptor
+    /// and frame them. One pose or several, the same: `Msg::ShowPoses` draws exactly
+    /// those (plus the receptor, which also keeps it in presets that draw it per
+    /// pose), and `Msg::FitPoses` re-aims on their ligands together, keeping the
+    /// viewing direction, with the pocket around them in view. Nothing selected:
+    /// every pose again, and the camera stays where it is.
     ///
-    /// The camera stays where the user put it. `Msg::Fit` frames every drawn layer,
-    /// and the shared receptor is always drawn, so a fit would frame the whole protein
-    /// rather than the pose (and undo the user's zoom). Framing one pose needs a
-    /// `render` message ("fit this pose"), not there yet.
+    /// Our own echo is ignored: a 3D pick already re-aimed on the picked atom (on the
+    /// render thread), and fitting again would fight the click.
     fn on_selection(&mut self, p: Publication, cx: &mut Context<Self>) {
         if self.connection.as_ref().is_some_and(|c| p.is_from(c.panel)) {
             return;
         }
+        let at = Instant::now();
         let Some(view) = &self.poses else { return };
-        let mut poses = p.selection.poses.iter();
-        let single = match (poses.next(), poses.next()) {
-            (Some(&pose), None) if (pose.0 as usize) < view.len() => Some(pose),
-            _ => None,
-        };
-        if single == self.focused {
-            return;
+        let selected: Vec<PoseId> = p
+            .selection
+            .poses
+            .iter()
+            .copied()
+            .filter(|pose| (pose.0 as usize) < view.len())
+            .collect();
+        // No "unchanged, do nothing" shortcut: the bus delivers only changes, and a
+        // row selected again after a 3D pick (our own echo, skipped above) re-frames.
+        if selected.is_empty() {
+            self.send(Msg::ShowOnly(None));
+        } else {
+            let poses: Vec<PoseId> = selected.iter().map(|&p| view.scene_pose(p)).collect();
+            let shown = view
+                .receptor
+                .into_iter()
+                .chain(poses.iter().copied())
+                .collect();
+            self.send(Msg::ShowPoses(shown));
+            self.send(Msg::FitPoses {
+                poses,
+                at,
+                report: self.fit_reports.clone(),
+            });
         }
-        self.focused = single;
-        self.send(Msg::ShowOnly(single.map(|p| view.scene_pose(p))));
+        self.selected = selected;
         cx.notify();
     }
 
@@ -319,9 +359,12 @@ impl Render for ViewportPanel {
         if let Some(source) = &self.source {
             title.push_str(&format!(" · {source}"));
         }
-        match (&self.poses, self.scene, self.focused) {
-            (Some(_), _, Some(pose)) => title.push_str(&format!(" · pose {}", pose.0)),
-            (Some(view), _, None) => title.push_str(&format!(" · {} poses", view.len())),
+        match (&self.poses, self.scene, self.selected.as_slice()) {
+            (Some(_), _, [pose]) => title.push_str(&format!(" · pose {}", pose.0)),
+            (Some(view), _, []) => title.push_str(&format!(" · {} poses", view.len())),
+            (Some(view), _, several) => {
+                title.push_str(&format!(" · {} of {} poses", several.len(), view.len()))
+            }
             (None, Some(scene), _) => title.push_str(&format!(" · {} atoms", scene.atoms)),
             (None, None, _) => {}
         }

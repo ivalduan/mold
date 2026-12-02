@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use glam::{Vec2, Vec3};
 use mold_mol::{Arena, PoseId};
 
-use crate::camera::OrbitCamera;
+use crate::camera::{BoundingSphere, OrbitCamera};
+use crate::focus::focus_framing;
 use crate::gpu::Gpu;
 use crate::layer::{Layer, preset};
 use crate::look::Look;
@@ -80,8 +81,22 @@ pub enum Msg {
     SetOrthographic(bool),
     /// Draw every pose (`None`) or only one.
     ShowOnly(Option<PoseId>),
-    /// Frame the visible poses.
+    /// Draw exactly these poses (layers scoped to one pose, such as a shared
+    /// receptor, are drawn regardless).
+    ShowPoses(Vec<PoseId>),
+    /// Frame everything drawn, the shared receptor included.
     Fit,
+    /// Frame these poses, shown or not: their ligands with a margin for the
+    /// pocket around them ([`crate::focus`]), from the current viewing
+    /// direction. Several poses are framed together. The next frame presented
+    /// is the re-aimed one; once it is presented, a [`FitReport`] goes to
+    /// `report` (if given), timed from `at` (when the request was made, e.g.
+    /// a selection delivered).
+    FitPoses {
+        poses: Vec<PoseId>,
+        at: Instant,
+        report: Option<Sender<FitReport>>,
+    },
     SetVisible(bool),
     /// Keep turning the camera, so every frame is a new one.
     SetSpin(bool),
@@ -130,6 +145,22 @@ pub struct PickReport {
     pub click_to_present_ms: Option<f32>,
     /// How far the picked atom's centre lands from the viewport centre after
     /// re-aiming, in physical pixels.
+    pub centring_error_px: Option<f32>,
+}
+
+/// What a [`Msg::FitPoses`] did.
+#[derive(Clone, Copy, Debug)]
+pub struct FitReport {
+    /// Poses asked for.
+    pub poses: usize,
+    /// What was framed (the poses' focus bounds, before the margin). `None`:
+    /// none of the poses is in the scene, and the camera did not move.
+    pub bounds: Option<BoundingSphere>,
+    /// From the request's `at` to `present` returning for the first frame
+    /// with the re-aimed camera.
+    pub request_to_present_ms: f32,
+    /// How far the framed centre lands from the viewport centre, in physical
+    /// pixels.
     pub centring_error_px: Option<f32>,
 }
 
@@ -243,6 +274,26 @@ struct Press {
     dragged: bool,
 }
 
+/// A camera fit waiting for the next frame.
+enum Fit {
+    /// Everything drawn.
+    Visible,
+    /// These poses' focus bounds.
+    Poses {
+        poses: Vec<PoseId>,
+        at: Instant,
+        report: Option<Sender<FitReport>>,
+    },
+}
+
+/// A [`Msg::FitPoses`] applied, waiting for its frame to be presented.
+struct PendingFit {
+    at: Instant,
+    report: Sender<FitReport>,
+    poses: usize,
+    bounds: Option<BoundingSphere>,
+}
+
 /// A click waiting for the frame that shows its result.
 struct PendingPick {
     at: Instant,
@@ -268,7 +319,8 @@ struct RenderLoop {
     layers: Vec<Layer>,
     look: Look,
     selected: Option<u32>,
-    fit_pending: bool,
+    fit: Option<Fit>,
+    pending_fit: Option<PendingFit>,
     visible: bool,
     dirty: bool,
     spin: bool,
@@ -298,7 +350,8 @@ impl RenderLoop {
             layers: preset::complex(),
             look: Look::default(),
             selected: None,
-            fit_pending: false,
+            fit: None,
+            pending_fit: None,
             visible: true,
             dirty: true,
             spin: false,
@@ -387,7 +440,7 @@ impl RenderLoop {
                             .ok();
                         self.loaded = Some(Loaded { arena, scene });
                         self.selected = None;
-                        self.fit_pending = true;
+                        self.fit = Some(Fit::Visible);
                         self.dirty = true;
                     }
                     Err(error) => {
@@ -406,8 +459,9 @@ impl RenderLoop {
             Msg::SetOrthographic(orthographic) => {
                 if self.camera.orthographic != orthographic {
                     self.camera.orthographic = orthographic;
-                    // Keep the framing: refit what is shown.
-                    self.fit_pending = true;
+                    // Keep the framing: refit what is shown, unless a fit
+                    // is already on its way.
+                    self.fit.get_or_insert(Fit::Visible);
                     self.dirty = true;
                 }
             }
@@ -417,8 +471,18 @@ impl RenderLoop {
                     self.dirty = true;
                 }
             }
+            Msg::ShowPoses(poses) => {
+                if let Some(loaded) = &mut self.loaded {
+                    loaded.scene.show_poses(&poses);
+                    self.dirty = true;
+                }
+            }
             Msg::Fit => {
-                self.fit_pending = true;
+                self.fit = Some(Fit::Visible);
+                self.dirty = true;
+            }
+            Msg::FitPoses { poses, at, report } => {
+                self.fit = Some(Fit::Poses { poses, at, report });
                 self.dirty = true;
             }
             Msg::SetVisible(visible) => {
@@ -578,16 +642,34 @@ impl RenderLoop {
         }
     }
 
+    /// Applies a pending fit once there is a viewport to fit into. A pose
+    /// fit keeps the viewing direction and is reported after its frame is
+    /// presented; one whose poses are all unknown leaves the camera alone.
     fn fit_if_pending(&mut self) {
-        if !self.fit_pending || !self.ready() {
+        if !self.ready() {
             return;
         }
-        self.fit_pending = false;
+        let Some(fit) = self.fit.take() else { return };
         let (width, height) = self.size();
-        if let Some(loaded) = &self.loaded
-            && let Some(bounds) = loaded.scene.visible_bounds()
-        {
-            self.camera.fit(bounds, width / height);
+        let Some(loaded) = &self.loaded else { return };
+        match fit {
+            Fit::Visible => {
+                if let Some(bounds) = loaded.scene.visible_bounds() {
+                    self.camera.fit(bounds, width / height);
+                }
+            }
+            Fit::Poses { poses, at, report } => {
+                let bounds = loaded.scene.focus_bounds(&loaded.arena, &poses);
+                if let Some(bounds) = bounds {
+                    self.camera.fit(focus_framing(bounds), width / height);
+                }
+                self.pending_fit = report.map(|report| PendingFit {
+                    at,
+                    report,
+                    poses: poses.len(),
+                    bounds,
+                });
+            }
         }
     }
 
@@ -660,6 +742,23 @@ impl RenderLoop {
         if !self.announced_ready {
             self.announced_ready = true;
             self.events.send(Event::Ready).ok();
+        }
+        if let Some(pending) = self.pending_fit.take() {
+            let (width, height) = self.size();
+            let centring_error_px = pending.bounds.and_then(|b| {
+                self.camera
+                    .project(b.center, width, height)
+                    .map(|p| (p - Vec2::new(width, height) * 0.5).length())
+            });
+            pending
+                .report
+                .send(FitReport {
+                    poses: pending.poses,
+                    bounds: pending.bounds,
+                    request_to_present_ms: pending.at.elapsed().as_secs_f32() * 1000.0,
+                    centring_error_px,
+                })
+                .ok();
         }
         if let Some(pending) = self.pending_pick.take() {
             let (width, height) = self.size();
