@@ -12,6 +12,22 @@ but in the SMILES' atom order, not the SD file's. One RDKit substructure match b
 the two puts it back: the molecules are the same graph, so the match exists, and where
 it is ambiguous the ambiguity is a symmetry of the molecule and the atoms it swaps are
 interchangeable by definition.
+
+## The score keys
+
+| key | |
+|---|---|
+| `affinity_kcal` | Vina's own score, **kcal/mol, negative, lower binds tighter**. An uncalibrated empirical docking score: it ranks poses of one ligand well and compares ligands only roughly |
+| `vina_rmsd_lb`, `vina_rmsd_ub` | the "dist from best mode" pair Vina prints, in Å. 0 for the best mode by construction |
+
+**Nothing is written into `affinity_pred`.** That pose-table column is a pIC50 —
+−log10(IC50 in molar), *higher* binds tighter (product owner, 2026-12-02) — and Vina's
+scoring function is not calibrated to real affinity, so a kcal/mol number put there
+would read as an affinity prediction it is not. Vina also produces no `plddt`, `iptm`
+or `binder_prob`: those are co-folding confidences and a docking program has none.
+`affinity_kcal` is being added to `mold_mol::pose_columns` in its own contract PR; the
+pose table ignores a score key outside its contract, so until that lands these numbers
+reach `events.ndjson` and the run directory but not the UI.
 """
 
 from __future__ import annotations
@@ -72,7 +88,8 @@ def read_poses(out_pdbqt: Path, ligand: Chem.Mol) -> list[Pose]:
         positions = mol.GetConformer(i).GetPositions()[order]
         scores = {}
         if i < len(energies) and energies[i] is not None:
-            scores["vina_kcal"] = float(energies[i])
+            # `affinity_kcal`, never `affinity_pred`: see the module docs.
+            scores["affinity_kcal"] = float(energies[i])
         poses.append(Pose(index=i, positions=positions, scores=scores))
     if not poses:
         raise PoseError("vina's output holds no pose")

@@ -145,5 +145,5 @@ def dock(job: Job) -> None:
         # reads it the moment the event arrives.
         job.pose(pose.index, cif, pose.scores)
         job.progress(pose.index + 1, samples)
-    best = min((p.scores.get("vina_kcal", 0.0) for p in found_poses), default=0.0)
+    best = min((p.scores.get("affinity_kcal", 0.0) for p in found_poses), default=0.0)
     job.log(f"{len(found_poses)} pose(s), best {best:.2f} kcal/mol")

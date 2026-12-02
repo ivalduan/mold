@@ -13,7 +13,7 @@ worker's README, "What is still owed"):
 
     def dock(job):
         job.started(5)
-        job.pose(0, "poses/0.cif", {"vina_kcal": -8.1})
+        job.pose(0, "poses/0.cif", {"affinity_kcal": -8.1})
 
     serve({None: dock})
 """
