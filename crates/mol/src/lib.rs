@@ -31,18 +31,47 @@ pub struct PoseId(pub u32);
 /// Column names of the pose table. The columns are the product.
 ///
 /// **Contract.** Nodes write these columns, panels read them.
+///
+/// Every column states its units and which direction is better, because a panel
+/// that orients an axis, sorts a table or thresholds a gate has no other way to
+/// know. A node that cannot measure a column leaves it null; nothing writes a
+/// sentinel.
 pub mod pose_columns {
+    /// Index of the pose in the coordinate arena, and the table's join key.
     pub const POSE_ID: &str = "pose_id";
+    /// The ligand's id, as its input record gave it.
     pub const LIGAND_ID: &str = "ligand_id";
+    /// Which sample of that ligand this is (the worker's pose index).
     pub const MODEL_RANK: &str = "model_rank";
+    /// Predicted local distance difference test, 0–1. **Higher is better.**
     pub const PLDDT: &str = "plddt";
+    /// Interface predicted TM-score, 0–1. **Higher is better.**
     pub const IPTM: &str = "iptm";
+    /// Predicted binding affinity as **pIC50** — `−log10(IC50 in molar)`.
+    /// **Higher binds tighter**; 4–9 is the usual range (pIC50 9 is 1 nM).
+    ///
+    /// Boltz-2 reports affinity natively as `log10(IC50 in µM)`, where *lower*
+    /// binds tighter, so its worker converts with `pIC50 = 6 − value`. Chosen
+    /// (product owner, 2026-12-02) so that every predicted-quality column here
+    /// reads the same way.
+    ///
+    /// **Not a docking score.** A scoring function's ΔG in kcal/mol belongs in
+    /// its own column, not here: AutoDock Vina's score is not calibrated to
+    /// real affinity, and writing it here would present a docking score as an
+    /// affinity prediction.
     pub const AFFINITY_PRED: &str = "affinity_pred";
+    /// Probability that the ligand binds at all, 0–1. **Higher is better.**
     pub const BINDER_PROB: &str = "binder_prob";
+    /// Steric clashes the gate counted. **Lower is better**; 0 is expected.
     pub const CLASH_COUNT: &str = "clash_count";
+    /// The ligand's internal strain, kcal/mol. **Lower is better.**
     pub const STRAIN_KCAL: &str = "strain_kcal";
+    /// Hydrogen bonds the profiler found. Context, not a verdict.
     pub const N_HBONDS: &str = "n_hbonds";
+    /// Salt bridges the profiler found. Context, not a verdict.
     pub const N_SALTBRIDGE: &str = "n_saltbridge";
+    /// Å from the reference pocket, once aligned. **Lower is better.**
     pub const POCKET_RMSD: &str = "pocket_rmsd";
+    /// The gate's verdict. `None` means the gate has not run.
     pub const GATE_PASS: &str = "gate_pass";
 }
