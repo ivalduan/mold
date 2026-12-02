@@ -1,0 +1,67 @@
+# The smallest honest Vina graph: put the crystal ligand back where it came from.
+#
+#   ligand (load_ligands) ─► each (split_ligands) ─► dock (cofold, worker = "vina") ─► gate (pose_gate)
+#   receptor (load_structure) ──────────────────────────────┘
+#
+# `fixtures/egfr/reference_ligand.sdf` is gefitinib as PDB 4WKQ deposits it, and
+# `receptor.cif` is that same crystal's kinase domain. So this is a **redock**: Vina
+# should find the crystal pose again, and the best mode's centroid should land within a
+# few Angstrom of where the crystal has it. That makes it a check of the whole chain —
+# mmCIF and SD in, PDBQT preparation, the search, poses back as mmCIF — with a known
+# right answer, which is what a one-ligand example is for.
+#
+#     mold workers sync vina                                           # once: the Python side
+#     uv run --project workers/vina python workers/vina/fetch-vina.py  # once: Vina itself
+#     mold run workers/vina/examples/redock_gefitinib.toml
+#
+# Run it from the repository root: paths are resolved as written.
+#
+# For a whole series, put `worker = "vina"` and this `pocket` on the co-fold node of
+# `workers/rdkit/examples/smiles_to_cofold.toml` instead — but read that worker's README
+# on wall clock first: Vina is tens of seconds per ligand, not milliseconds.
+
+[recipe]
+format = 1
+executor = "local"
+
+[node.receptor]
+kind = "load_structure"
+label = "EGFR 4WKQ"
+
+[node.receptor.params]
+path = "fixtures/egfr/receptor.cif"
+
+[node.ligand]
+kind = "load_ligands"
+label = "Gefitinib (crystal pose)"
+
+[node.ligand.params]
+path = "fixtures/egfr/reference_ligand.sdf"
+
+[node.each]
+kind = "split_ligands"
+label = "One item per ligand"
+inputs = { ligands = "ligand.ligands" }
+
+[node.dock]
+kind = "cofold"
+label = "Dock (AutoDock Vina)"
+# Preparing the receptor is seconds, and the search at exhaustiveness 8 is tens of
+# them; the default 60 s would cancel a run that was working.
+timeout = 600.0
+inputs = { ligands = "each.ligands", receptor = "receptor.structure" }
+
+[node.dock.params]
+worker = "vina"
+samples = 5
+seed = 42
+# The ATP site of 4WKQ: the centroid of the crystal ligand's 31 heavy atoms. This
+# ligand is already in the pocket, so the worker would find the site from its own
+# position if `pocket` were left empty — it is written out because a recipe that says
+# where it docks is a recipe you can read.
+pocket = [1.46, 194.21, 20.41]
+
+[node.gate]
+kind = "pose_gate"
+label = "Pose gate"
+inputs = { poses = "dock.poses" }
