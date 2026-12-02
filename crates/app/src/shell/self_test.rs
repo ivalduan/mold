@@ -7,7 +7,9 @@
 //! name in the title; Save As writes canonical text that re-opens to the same graph;
 //! an edit marks the document modified and undo clears it; New gives an empty graph;
 //! switching the theme to light and back reaches the panels, the canvas and the 3D
-//! background (the user's settings file is not touched).
+//! background (the user's settings file is not touched). After a run: selecting a row
+//! shows that pose alone and frames it, the re-aimed frame presented within 100 ms of
+//! the selection reaching the 3D view, and so does selecting several rows.
 
 use std::time::{Duration, Instant};
 
@@ -109,13 +111,85 @@ pub fn run(cx: &mut Context<Workspace>, window: &mut Window) {
 
             // Another panel selects row 1: the 3D view shows that pose alone.
             phase("select");
-            this.update(cx, |this, cx| this.select_for_test(1, cx)).ok();
+            let fits = this.update(cx, |this, cx| this.measure_fits(cx)).ok();
+            this.update(cx, |this, cx| this.select_for_test(&[1], cx))
+                .ok();
             let selected = settle(&this, cx, &wait, |f| f.focused.is_some()).await;
             if selected.focused != Some(1) {
                 failures.push(format!(
                     "selecting row 1 focused {:?} in the 3D view",
                     selected.focused
                 ));
+            }
+
+            // ... and frames it: selection delivered → re-aimed frame presented
+            // within the 100 ms budget, the pose's centre in the middle of the view.
+            // Then other single rows, then several rows framed together.
+            if let (true, Some(fits), Some((_, poses))) = (ready, fits, selected.scene) {
+                phase("fit-pose");
+                let rows = (poses.max(2) - 1) as u32;
+                let mut selections: Vec<Vec<u32>> = vec![vec![1]];
+                selections.extend((1..10).map(|i| vec![(1 + i * 7) % rows]));
+                selections.push((0..rows.min(4)).collect());
+                // The bus delivers only changes.
+                selections.dedup();
+                let mut latencies: Vec<f32> = Vec::new();
+                for (i, rows) in selections.iter().enumerate() {
+                    if i > 0 {
+                        this.update(cx, |this, cx| this.select_for_test(rows, cx))
+                            .ok();
+                    }
+                    let mut report = None;
+                    let waiting = Instant::now();
+                    while report.is_none() && waiting.elapsed() < Duration::from_secs(5) {
+                        report = fits.try_recv().ok();
+                        if report.is_none() {
+                            wait(5).await;
+                        }
+                    }
+                    let Some(report) = report else {
+                        failures.push(format!("selecting rows {rows:?} reported no fit"));
+                        continue;
+                    };
+                    let ms = report.request_to_present_ms;
+                    latencies.push(ms);
+                    println!(
+                        "fit rows {rows:?}: {} poses, framed radius {:.1} Å, selection \
+                         delivered -> re-aimed frame presented {ms:.1} ms (budget 100 ms), \
+                         centring error {:.2} px",
+                        report.poses,
+                        report.bounds.map_or(f32::NAN, |b| b.radius),
+                        report.centring_error_px.unwrap_or(f32::NAN),
+                    );
+                    if report.poses != rows.len() || report.bounds.is_none() {
+                        failures.push(format!("rows {rows:?}: fitted {report:?}"));
+                    }
+                    if ms >= 100.0 {
+                        failures.push(format!("rows {rows:?}: re-aimed frame after {ms:.1} ms"));
+                    }
+                    if report.centring_error_px.is_none_or(|e| e > 2.0) {
+                        failures.push(format!(
+                            "rows {rows:?}: framed centre off by {:?} px",
+                            report.centring_error_px
+                        ));
+                    }
+                }
+                let several = this.update(cx, |this, cx| this.facts(cx)).expect("alive");
+                if Some(&several.selected) != selections.last() {
+                    failures.push(format!(
+                        "several rows selected, the 3D view shows {:?}",
+                        several.selected
+                    ));
+                }
+                latencies.sort_by(f32::total_cmp);
+                if let (Some(min), Some(max)) = (latencies.first(), latencies.last()) {
+                    println!(
+                        "fit: selection -> re-aimed frame presented min {min:.1} / median \
+                         {:.1} / max {max:.1} ms over {} fits",
+                        latencies[latencies.len() / 2],
+                        latencies.len()
+                    );
+                }
             }
 
             // Inspect: a structure goes to the 3D view alone; a ligand set says why
@@ -293,6 +367,8 @@ pub struct Facts {
     pub scene: Option<(u32, usize)>,
     /// The table pose the 3D view shows alone.
     pub focused: Option<u32>,
+    /// The table poses the 3D view shows (and framed) for another panel's selection.
+    pub selected: Vec<u32>,
     /// Rows in the pose table, when it shows a node.
     pub table_rows: Option<usize>,
     /// GPUI Kit's theme is dark.
