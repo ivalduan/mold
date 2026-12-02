@@ -1,0 +1,3 @@
+# The AutoDock Vina executable `fetch-vina.py` downloads. Never committed: Mold does
+# not redistribute it, and a 1.2 MB binary has no business in a Git history.
+bin/

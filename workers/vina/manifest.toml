@@ -1,8 +1,21 @@
-# Worker manifest (draft schema, owned by WS-05).
+# AutoDock Vina worker. CPU-only and native on Windows, which is why it is Mold's
+# first real co-fold/dock worker (Boltz-2 needs a provisioned WSL2 distro and a big
+# GPU). Contract: docs/worker-protocol.md.
+#
+# The environment is a locked uv project beside this file, so `mold workers sync vina`
+# installs it (ADR-0015). It carries meeko, RDKit, gemmi and numpy only: **Vina itself
+# is the official upstream executable**, run as a child process, because the `vina`
+# PyPI package has no Windows wheel and its sdist needs Boost. Vina is Apache-2.0, so
+# that is a build decision and not a licence one (unlike gnina, adr/0008).
+# README.md says how to get the executable; `fetch-vina.py` downloads it.
+#
+# No [[node]] block on purpose: poses stream through `pose` events and `PoseSet` is
+# not a declared node's port type in protocol 1, so Vina is driven by the built-in
+# `cofold` node (`worker = "vina"`).
 name = "vina"
 executable = "python -m mold_worker_vina"
-environment = "conda:mold-vina"
+environment = "uv"
 needs_gpu = false              # Vina is CPU-only and runs natively on Windows
 model = "autodock-vina"
-model_version = "TODO-pin"
+model_version = "1.2.7"
 license = "Apache-2.0"

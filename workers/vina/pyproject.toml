@@ -1,0 +1,34 @@
+[project]
+name = "mold-worker-vina"
+version = "0.1.0"
+description = "Mold's AutoDock Vina worker: PDBQT preparation and pose streaming around the official Vina executable (ADR-0015)"
+readme = "README.md"
+license = "Apache-2.0"
+# The same interpreter the RDKit worker pins, so the two environments share uv's
+# managed Python download.
+requires-python = "==3.12.*"
+# Vina itself is NOT here: the `vina` PyPI package is an sdist-only SWIG binding that
+# needs Boost at build time and ships wheels for Linux x86_64 only, so it cannot be
+# installed reproducibly on Windows. The upstream project's official executable is run
+# as a child process instead (see `src/mold_worker_vina/engine.py`).
+#
+# meeko 0.8.0 declares **no dependencies at all** and still imports rdkit, scipy and
+# numpy, so they are pinned here rather than resolved through it.
+dependencies = [
+  "meeko==0.8.0",      # PDBQT in and out: receptor templates, ligand torsion trees
+  "rdkit==2026.9.2",   # meeko's molecule layer, and the SD records Mold sends
+  "gemmi==0.7.5",      # mmCIF in, mmCIF out
+  "scipy>=1.14,<2",    # meeko.receptor_pdbqt imports scipy.spatial
+  "numpy>=2,<3",
+]
+
+[dependency-groups]
+# `mold workers sync` installs with --no-dev: tests never ship.
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["uv_build>=0.8,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
