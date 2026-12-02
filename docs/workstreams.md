@@ -42,8 +42,9 @@ How these are run in parallel: [orchestration.md](orchestration.md).
 
 ### Every registered node kind in one graph (orchestrator, 2026-12-02)
 
-Checked on `main` (2dbd943), release build, this Windows box, no GPU worker and no network: one
-recipe wiring **all 11 node kinds this build registers** — `load_table` → `smiles_to_ligands` →
+Checked on `main` (2dbd943), release build, this Windows box, no GPU worker and no network:
+[`crates/app/demo/all_node_kinds.toml`](../crates/app/demo/all_node_kinds.toml), which wires
+**all 11 node kinds this build registers** — `load_table` → `smiles_to_ligands` →
 `prepare_ligands` (the two RDKit ones) → `split_ligands` → `cofold` → `pose_gate` →
 `interaction_profiler`, with `msa_query` on the offline `.a3m` provider feeding co-fold's optional
 `Msa` port, `gather_ligands` re-joining the split, and `load_structure` + `load_ligands` as the
@@ -54,6 +55,11 @@ loaders.
 | `mold check` | 11 nodes, 3 terminal |
 | `mold run` | **1,587 items, all cooked, 48 s**; 395 of 401 SMILES through RDKit, 790 gated poses, a 790-row contacts table |
 | `mold-app --self-test` | **passed**; 11 nodes cached, 37,427 atoms / 791 structures in the scene, 790 table rows, and the select, inspect, save-as, reopen, undo and theme phases green |
+
+The recipe is committed, and `the_all_kinds_recipe_uses_every_kind_this_build_registers`
+(`crates/app`) asserts that the kinds it uses are exactly the kinds this build registers, manifests
+included — so a new node kind fails that test until it is wired in here. The test needs no Python;
+cooking it does.
 
 What this does **not** show: co-fold is `mock-cofold`, so no real model has run; and the eleven
 *kinds* are not the eleven *v0.1 nodes* — four of those (Prepare Receptor, Align to Reference, Join

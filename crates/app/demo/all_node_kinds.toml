@@ -1,0 +1,107 @@
+# Every node kind this build registers, in one graph: 11 kinds, 11 nodes. Not the
+# prettiest recipe — a demonstration that each kind loads, cooks and caches, and the
+# thing to run after a change to `nodes`, `jobs` or a worker manifest.
+#
+#   smiles (load_table) ─► to3d (smiles_to_ligands) ─► prep (prepare_ligands)
+#        ─► each (split_ligands) ─┬─► cofold (cofold) ─► gate (pose_gate)
+#                                 │        ▲                  └─► contacts (interaction_profiler)
+#                                 │        │
+#   receptor (load_structure) ─────┼───────┤
+#        └─► msa (msa_query) ──────┼───────┘
+#                                 └─► regather (gather_ligands)
+#
+#   reference (load_ligands)                  a loader on its own, to inspect
+#
+# `smiles_to_ligands` and `prepare_ligands` are declared by workers/rdkit/manifest.toml
+# (ADR-0015): no Rust is written for them, and they need the worker's environment —
+# `mold workers sync rdkit` once, or let the app offer to install it. `msa_query` takes
+# the **offline** `.a3m` provider, so this recipe sends nothing anywhere, and co-folding
+# is the deterministic mock worker, so it needs no GPU.
+#
+#     mold run crates/app/demo/all_node_kinds.toml
+#     mold-app crates/app/demo/all_node_kinds.toml      # F5 to run it
+#
+# Paths inside a recipe are resolved as written: run it from the repository root.
+#
+# Checked on 2026-12-02 (release, Windows, no GPU worker): 1,587 items cooked in 48 s,
+# 395 of the fixture's 401 SMILES through RDKit (6 deliberate failures land in
+# `to3d.errors`), 790 gated poses and a 790-row contacts table.
+
+[recipe]
+format = 1
+executor = "local"
+
+[node.cofold]
+kind = "cofold"
+label = "mock co-fold"
+timeout = 120.0
+inputs = { ligands = "each.ligands", msa = "msa.msa", receptor = "receptor.structure" }
+
+[node.cofold.params]
+worker = "mock-cofold"
+samples = 2
+seed = 7
+
+[node.contacts]
+kind = "interaction_profiler"
+label = "Contacts"
+inputs = { poses = "gate.poses" }
+
+[node.each]
+kind = "split_ligands"
+label = "One item per ligand"
+inputs = { ligands = "prep.ligands" }
+
+[node.gate]
+kind = "pose_gate"
+label = "Pose gate"
+inputs = { poses = "cofold.poses" }
+
+[node.msa]
+kind = "msa_query"
+label = "MSA (offline .a3m)"
+inputs = { sequence = "receptor.sequence" }
+
+[node.msa.params]
+provider = "a3m"
+path = "fixtures/egfr/receptor.a3m"
+
+[node.prep]
+kind = "prepare_ligands"
+label = "Prepare Ligands"
+timeout = 1800.0
+inputs = { ligands = "to3d.ligands" }
+
+[node.receptor]
+kind = "load_structure"
+label = "EGFR 4WKQ"
+
+[node.receptor.params]
+path = "fixtures/egfr/receptor.cif"
+
+[node.reference]
+kind = "load_ligands"
+label = "Reference ligand (SDF)"
+
+[node.reference.params]
+path = "fixtures/egfr/reference_ligand.sdf"
+
+[node.regather]
+kind = "gather_ligands"
+label = "Gathered again"
+inputs = { in = "each.ligands" }
+
+[node.smiles]
+kind = "load_table"
+label = "EGFR series (SMILES)"
+
+[node.smiles.params]
+path = "fixtures/egfr/ligands.smi"
+header = false
+columns = ["smiles", "id", "pic50", "source"]
+
+[node.to3d]
+kind = "smiles_to_ligands"
+label = "SMILES to 3D"
+timeout = 1800.0
+inputs = { smiles = "smiles.table" }

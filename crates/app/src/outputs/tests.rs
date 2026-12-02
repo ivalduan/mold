@@ -107,6 +107,49 @@ fn a_set_without_a_receptor_maps_rows_to_poses_directly() {
     assert_eq!(view.table_pose(PoseId(0)), None, "no rows");
 }
 
+/// `demo/all_node_kinds.toml` wires **every kind this build registers**, the ones a
+/// worker manifest declares included, so a new kind has to be added to it — which is
+/// the point: the recipe is how we show each kind still loads and cooks. Cooking it
+/// needs the RDKit environment, so that part is by hand (`crates/nodes/CLAUDE.md`);
+/// this test is the half that runs with no Python.
+#[test]
+fn the_all_kinds_recipe_uses_every_kind_this_build_registers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("demo/all_node_kinds.toml");
+    let host = mold_session::Host::discover(Some(&crate::test_support::workers_dir()))
+        .expect("the shipped manifests");
+    let registry = host.registry();
+    let (_, recipe) = crate::document::Document::open(&path, &registry).expect("the recipe");
+
+    let mut used: Vec<&str> = recipe
+        .graph
+        .nodes
+        .values()
+        .map(|d| d.kind.as_str())
+        .collect();
+    used.sort_unstable();
+    used.dedup();
+    let mut registered: Vec<&str> = registry.kinds().map(|s| s.kind.as_str()).collect();
+    registered.sort_unstable();
+    assert_eq!(
+        used, registered,
+        "a kind this build registers is missing from demo/all_node_kinds.toml (or the \
+         recipe names one that is gone)"
+    );
+    assert_eq!(
+        recipe.graph.unbound_inputs(&registry),
+        [],
+        "every input is connected"
+    );
+    for (id, data) in &recipe.graph.nodes {
+        if let Some(mold_graph::ParamValue::Str(file)) = data.params.get("path") {
+            assert!(
+                crate::test_support::repo().join(file).is_file(),
+                "`{id}` reads {file}, which must be committed so a fresh clone has it"
+            );
+        }
+    }
+}
+
 /// `scripts/demo.ps1` opens this recipe; a node change that breaks it should fail
 /// here, not in front of someone trying Mold for the first time.
 #[test]
