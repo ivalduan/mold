@@ -46,7 +46,9 @@ Extra fields are allowed and reach the node. An unknown `event`, a missing field
 
 A `pose` event is appended to the pose table and the arena **the moment it arrives**: poses stream into the workspace as the GPU finishes them. That behaviour is most of the demo. Every event except `finished` goes to the node's `collect_event` as it arrives; `finished` goes to `collect_finish`.
 
-Score keys should use the pose-table column names (`plddt`, `iptm`, `affinity_pred`, `binder_prob`) where they mean the same thing.
+Score keys should use the pose-table column names (`plddt`, `iptm`, `affinity_pred`, `binder_prob`) where they mean the same thing — **the same units and the same direction**, as `mold_mol::pose_columns` documents each one. A score that means something else takes its own key, and reaches the UI once it has a column of its own.
+
+The trap is `affinity_pred`, which is **pIC50** (`−log10(IC50 in molar)`, higher binds tighter). A worker whose model reports affinity differently converts: Boltz-2's native `log10(IC50 in µM)` becomes `pIC50 = 6 − value`. A docking score in kcal/mol is **not** this column — AutoDock Vina's score is not calibrated to real affinity, so it uses its own key and never `affinity_pred`.
 
 ## How a run ends
 | Worker does | Item |
