@@ -206,10 +206,23 @@ def _by_number(key: str) -> tuple[str, int]:
 
 @dataclass
 class Ligand:
-    """One prepared ligand: its PDBQT, and the RDKit molecule the poses map back to."""
+    """One prepared ligand, and the two molecules it takes to dock it.
+
+    They are not the same molecule, and the difference is a contract:
+
+    - `mol` is the SD record **exactly as it arrived**. It is what the poses are
+      written from, because `CoFold::collect_event` compares a pose file's atoms
+      against the ligand it staged and refuses the pose if they differ.
+    - `docked` is `mol` with explicit hydrogens, because meeko refuses implicit ones.
+      For a ligand from `smiles_to_ligands` (`hydrogens = true`) the two are the same
+      size; for an SD file written without them — `fixtures/egfr/reference_ligand.sdf`
+      has 31 heavy atoms and no H — `docked` is larger, and writing *that* molecule's
+      atoms into a pose file fails the item.
+    """
 
     pdbqt: Path
     mol: Chem.Mol
+    docked: Chem.Mol
     name: str
 
 
@@ -242,10 +255,11 @@ def prepare_ligand(sdf: Path, out: Path) -> Ligand:
 
     mol = read_ligand(sdf)
     name = mol.GetProp("_Name") if mol.HasProp("_Name") else out.stem
-    # meeko refuses implicit hydrogens; `addCoords` keeps the conformer 3D.
-    mol = Chem.AddHs(mol, addCoords=True)
+    # meeko refuses implicit hydrogens; `addCoords` keeps the conformer 3D. This is a
+    # second molecule, not a replacement: see `Ligand`.
+    docked = Chem.AddHs(mol, addCoords=True)
     try:
-        setups = MoleculePreparation().prepare(mol)
+        setups = MoleculePreparation().prepare(docked)
     except Exception as e:
         raise PrepareError(f"meeko could not prepare ligand `{name}`: {e}") from None
     if not setups:
@@ -255,7 +269,7 @@ def prepare_ligand(sdf: Path, out: Path) -> Ligand:
         raise PrepareError(f"meeko could not write ligand `{name}` as PDBQT: {err}")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(pdbqt, encoding="utf-8")
-    return Ligand(pdbqt=out, mol=mol, name=name)
+    return Ligand(pdbqt=out, mol=mol, docked=docked, name=name)
 
 
 # ---------------------------------------------------------------------------

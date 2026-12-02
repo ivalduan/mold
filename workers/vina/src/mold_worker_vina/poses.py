@@ -5,13 +5,23 @@ ligand it was folded from, so it **refuses a pose whose atoms are not the input
 ligand's, in the input's order** (`crates/nodes/src/cofold.rs`, `append_predicted`).
 That is the contract this module exists to keep.
 
-PDBQT is a lossy intermediate: meeko merges nonpolar hydrogens into their parent
-carbon, so the docked file holds fewer atoms than the ligand. meeko reconstructs the
-whole molecule from the `REMARK SMILES` it wrote into the PDBQT, hydrogens included —
-but in the SMILES' atom order, not the SD file's. One RDKit substructure match between
-the two puts it back: the molecules are the same graph, so the match exists, and where
-it is ambiguous the ambiguity is a symmetry of the molecule and the atoms it swaps are
-interchangeable by definition.
+PDBQT is a lossy intermediate twice over:
+
+- meeko **merges nonpolar hydrogens** into their parent carbon, so the docked file
+  holds fewer atoms than the molecule that was docked;
+- the molecule that was docked is not the molecule that arrived. meeko refuses implicit
+  hydrogens, so a ligand from an SD file written without them is hydrogenated first
+  (`prepare.Ligand`), and a pose written from *that* molecule has more atoms than the
+  ligand the node staged. `fixtures/egfr/reference_ligand.sdf` is 31 heavy atoms and no
+  H; hydrogenated it is 55, and the node rejected the pose for exactly that reason the
+  first time this ran end to end.
+
+meeko reconstructs the whole molecule from the `REMARK SMILES` it wrote into the
+PDBQT, hydrogens included — but in the SMILES' atom order, not the SD file's. One RDKit
+substructure match of **the ligand as it arrived** into the reconstruction settles both
+problems at once: it yields that ligand's atoms, in its order, and nothing else. The
+match exists because the two are the same molecule; where it is ambiguous the ambiguity
+is a symmetry of the molecule, and the atoms it swaps are interchangeable by definition.
 
 ## The score keys
 
@@ -73,12 +83,23 @@ def read_poses(out_pdbqt: Path, ligand: Chem.Mol) -> list[Pose]:
             f"vina's output holds {len(rebuilt)} molecules; one ligand was docked"
         )
     mol = rebuilt[0]
+    # `ligand` is the SD record **as it arrived**, with hydrogens or without; the
+    # rebuilt molecule always has them explicit, because PDBQT and meeko do. Matching
+    # the input *into* the rebuilt one therefore yields exactly the input's atoms, in
+    # the input's order, which is the only atom set a pose file may hold.
     match = mol.GetSubstructMatch(ligand)
     if len(match) != ligand.GetNumAtoms():
         raise PoseError(
-            f"the docked molecule ({mol.GetNumAtoms()} atoms) does not match the input "
-            f"ligand ({ligand.GetNumAtoms()} atoms): meeko changed the molecule, so the "
-            "poses cannot be attributed to the ligand's atoms"
+            f"the docked molecule ({mol.GetNumAtoms()} atoms) does not contain the input "
+            f"ligand ({ligand.GetNumAtoms()} atoms) as a substructure: meeko changed the "
+            "molecule, so the poses cannot be attributed to the ligand's atoms"
+        )
+    got = [mol.GetAtomWithIdx(i).GetSymbol() for i in match]
+    want = [a.GetSymbol() for a in ligand.GetAtoms()]
+    if got != want:
+        raise PoseError(
+            "the docked molecule's atoms do not line up with the input ligand's: "
+            f"elements {''.join(want)} against {''.join(got)}"
         )
     order = list(match)
     data = docked._pose_data

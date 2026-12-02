@@ -202,8 +202,13 @@ def test_the_ligand_pdbqt_has_a_torsion_tree(run_dir, monkeypatch):
     text = ligand.pdbqt.read_text(encoding="utf-8")
     assert "ROOT" in text and "BRANCH" in text, "gefitinib has rotatable bonds"
     assert ligand.name == "4WKQ_IRE"
-    # Hydrogens were added: the SD fixture has none explicit, and meeko needs them.
-    assert any(a.GetAtomicNum() == 1 for a in ligand.mol.GetAtoms())
+    # Two molecules, not one, and the difference is the contract the first end-to-end
+    # run broke: meeko needs explicit hydrogens, so `docked` has them; `mol` is the SD
+    # record untouched, and it is what the poses are written from, because the co-fold
+    # node refuses a pose whose atoms are not the ones it staged.
+    assert any(a.GetAtomicNum() == 1 for a in ligand.docked.GetAtoms())
+    assert not any(a.GetAtomicNum() == 1 for a in ligand.mol.GetAtoms())
+    assert ligand.mol.GetNumAtoms() == 31 and ligand.docked.GetNumAtoms() == 55
 
 
 def test_a_ligand_far_from_the_receptor_fails_cleanly_without_a_pocket(run_dir, fake_vina):
@@ -230,7 +235,7 @@ def test_the_ligands_own_position_is_the_site_when_it_is_already_bound(run_dir, 
     lands on it. Case 2 of the three."""
     monkeypatch.chdir(run_dir)
     rec = prepare.read_receptor(Path("receptor.cif"))
-    mol = Chem.AddHs(prepare.read_ligand(Path("ligands.sdf")), addCoords=True)
+    mol = prepare.read_ligand(Path("ligands.sdf"))
     box = prepare.site_of(mol, None, rec.heavy)
     for axis, want in enumerate(POCKET):
         assert abs(box.centre[axis] - want) < 0.5, box.centre
@@ -273,15 +278,20 @@ def test_a_malformed_pocket_fails_before_anything_runs(run_dir, fake_vina):
 def test_a_pose_cif_keeps_the_input_ligands_atoms_in_the_input_order(run_dir, fake_vina):
     """What `CoFold::collect_event` refuses a pose for: the same atoms, same elements,
     same order. The node takes the bonds from the ligand, so an order that drifted
-    would silently produce a molecule with the wrong connectivity."""
+    would silently produce a molecule with the wrong connectivity.
+
+    **The ligand here is the SD record untouched**, not a hydrogenated copy of it.
+    Asserting against `AddHs(...)` is what let the first version of this worker pass
+    its tests and then fail the real graph: it wrote 55-atom poses for a 31-atom
+    ligand, and `mold run` said so.
+    """
     job = spec({"samples": 2, "seed": 3, "pocket": POCKET})
     events, stderr = run_worker(run_dir, job, fake_vina)
     assert events[-1]["status"] == "ok", (events[-1], stderr)
 
-    ligand = Chem.AddHs(
-        Chem.SDMolSupplier(str(run_dir / "ligands.sdf"), removeHs=False)[0], addCoords=True
-    )
+    ligand = Chem.SDMolSupplier(str(run_dir / "ligands.sdf"), removeHs=False)[0]
     want = [a.GetSymbol().upper() for a in ligand.GetAtoms()]
+    assert len(want) == 31, "the fixture is 31 heavy atoms with no explicit hydrogens"
     for event in poses_of(events):
         lines = [
             line
@@ -299,9 +309,7 @@ def test_a_pose_is_a_rigid_rearrangement_of_a_real_molecule(run_dir, fake_vina):
     never stretches bonds, and the PDBQT round trip must not either."""
     job = spec({"samples": 2, "seed": 4, "pocket": POCKET})
     events, _ = run_worker(run_dir, job, fake_vina)
-    ligand = Chem.AddHs(
-        Chem.SDMolSupplier(str(run_dir / "ligands.sdf"), removeHs=False)[0], addCoords=True
-    )
+    ligand = Chem.SDMolSupplier(str(run_dir / "ligands.sdf"), removeHs=False)[0]
     for event in poses_of(events):
         text = (run_dir / event["cif_path"]).read_text(encoding="utf-8")
         xyz = np.asarray(
