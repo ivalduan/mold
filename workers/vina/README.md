@@ -181,11 +181,33 @@ Two things worth knowing from those numbers:
   default at `--cpu 4`**; the worker keeps Vina's own 8 because the number that ships
   should be Vina's until a node parameter makes it a choice.
 
+### End to end, through the graph
+
+SMILES → `smiles_to_ligands` → `prepare_ligands` → `split_ligands` →
+`cofold (worker = "vina")` → `pose_gate`, on the fixture series' first 14 ligands
+(17–29 heavy atoms, mean 22), `samples = 5`, `mold run --jobs 4`:
+
+| | |
+|---|---|
+| wall clock | **44.4 s** for 46 items, 70 poses |
+| per dock item | 6.5 s min, 10.5 s median, 19.7 s max; 147.6 s of work in all |
+| slot efficiency | 147.6 s of work in 44.4 s on 4 slots = **3.3×**, i.e. 83% |
+| `affinity_kcal` | −8.60 to −6.35, mean −7.37 |
+| pose gate | **70 of 70 pass**, `clash_count` 0 for every pose |
+
+**A real docking program passes the pose gate.** `mock-cofold` passes 184 of 300,
+because it draws 35% of its poses deliberately sloppily; Vina is minimising an energy
+with a steric term, so it does not hand back a pose that clashes or has a stretched
+bond. Worth saying plainly: the gate earns its keep against a bad *prediction* or a
+broken worker, not against a bad dock, and a demo whose gate column is a mix is showing
+the mock's sloppiness rather than anything about docking.
+
 So the whole 395-ligand fixture is **not** something Vina does inside the demo's
-"fresh clone to running demo in under 10 minutes": about 18 s per ligand at
-exhaustiveness 4, and four items in parallel is all 16 cores will take at `--cpu 4`, so
-roughly half an hour. A real-Vina demo wants **16 to 20 ligands**, which is ~1.5 minutes
-of docking and still produces a pose-gate column with a genuine mix.
+"fresh clone to running demo in under 10 minutes". The 14 above are the small end of
+the series; across its full 17–44 heavy-atom range the per-item cost is more like
+15–20 s, and four items at a time is all 16 cores will take at `--cpu 4`, so roughly
+**half an hour**. A real-Vina demo wants **16 to 20 ligands**, which is well under two
+minutes.
 
 ## Limits
 
