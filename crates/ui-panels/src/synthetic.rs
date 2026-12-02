@@ -77,6 +77,9 @@ pub fn pose_table(rows: usize, seed: u64) -> DataFrame {
             Column::new(col::PLDDT.into(), plddt),
             Column::new(col::IPTM.into(), iptm),
             Column::new(col::AFFINITY_PRED.into(), affinity),
+            // All null: this generator mimics a co-fold, and a co-fold has no
+            // docking score. A column nothing measured is null, never a sentinel.
+            Column::new(col::AFFINITY_KCAL.into(), vec![None::<f64>; n]),
             Column::new(col::BINDER_PROB.into(), binder),
             Column::new(col::CLASH_COUNT.into(), clashes),
             Column::new(col::STRAIN_KCAL.into(), strain),

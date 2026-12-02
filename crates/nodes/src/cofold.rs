@@ -285,6 +285,7 @@ impl Processor for CoFold {
             plddt: score("plddt"),
             iptm: score("iptm"),
             affinity_pred: score("affinity_pred"),
+            affinity_kcal: score("affinity_kcal"),
             binder_prob: score("binder_prob"),
             ..PoseRow::default()
         });

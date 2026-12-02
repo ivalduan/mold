@@ -55,11 +55,24 @@ pub mod pose_columns {
     /// (product owner, 2026-12-02) so that every predicted-quality column here
     /// reads the same way.
     ///
-    /// **Not a docking score.** A scoring function's ΔG in kcal/mol belongs in
-    /// its own column, not here: AutoDock Vina's score is not calibrated to
+    /// **Not a docking score.** A scoring function's ΔG in kcal/mol goes to
+    /// [`AFFINITY_KCAL`], not here: AutoDock Vina's score is not calibrated to
     /// real affinity, and writing it here would present a docking score as an
     /// affinity prediction.
     pub const AFFINITY_PRED: &str = "affinity_pred";
+    /// A docking program's score: **kcal/mol, negative, and the one column here
+    /// where *lower* binds tighter.** Typical hits are −6 to −11.
+    ///
+    /// An **uncalibrated empirical** score, not a predicted affinity. It ranks
+    /// poses of one ligand well and compares two ligands only roughly, which is
+    /// why it is not [`AFFINITY_PRED`]: two numbers in one column would have to
+    /// mean the same thing, and a kcal/mol score and a pIC50 differ in sense,
+    /// scale, and in whether they are calibrated against measured data at all.
+    ///
+    /// Because it runs against the grain of every other column, a panel that
+    /// sorts, thresholds or orients an axis on it has to reverse it, and says so.
+    /// AutoDock Vina writes this column (`workers/vina`).
+    pub const AFFINITY_KCAL: &str = "affinity_kcal";
     /// Probability that the ligand binds at all, 0–1. **Higher is better.**
     pub const BINDER_PROB: &str = "binder_prob";
     /// Steric clashes the gate counted. **Lower is better**; 0 is expected.

@@ -319,5 +319,8 @@ fn malformed_tables_are_refused() {
     ));
     // The empty contract table is fine.
     let empty = PoseTableModel::from_frame(&mold_mol::pose_table::empty()).unwrap();
-    assert_eq!((empty.row_count(), empty.columns().len()), (0, 13));
+    assert_eq!(
+        (empty.row_count(), empty.columns().len()),
+        (0, mold_mol::pose_table::SCHEMA.len())
+    );
 }

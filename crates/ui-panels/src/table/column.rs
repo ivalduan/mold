@@ -45,7 +45,7 @@ impl ColumnSpec {
 
 /// The pose-table columns in `mold_mol::pose_table::SCHEMA` order, with how
 /// each is shown. A unit test keeps names and types in step with `SCHEMA`.
-pub const COLUMNS: [ColumnSpec; 13] = [
+pub const COLUMNS: [ColumnSpec; 14] = [
     spec(
         col::POSE_ID,
         "pose",
@@ -87,6 +87,15 @@ pub const COLUMNS: [ColumnSpec; 13] = [
         ColumnType::Float64,
         CellFormat::Fixed(2),
         80.0,
+    ),
+    // Titled for its units, like `strain_kcal`, because this is the one column
+    // where lower is better and the header is where a reader learns that.
+    spec(
+        col::AFFINITY_KCAL,
+        "dock kcal/mol",
+        ColumnType::Float64,
+        CellFormat::Fixed(2),
+        115.0,
     ),
     spec(
         col::BINDER_PROB,

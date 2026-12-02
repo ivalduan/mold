@@ -35,9 +35,9 @@ is a symmetry of the molecule, and the atoms it swaps are interchangeable by def
 scoring function is not calibrated to real affinity, so a kcal/mol number put there
 would read as an affinity prediction it is not. Vina also produces no `plddt`, `iptm`
 or `binder_prob`: those are co-folding confidences and a docking program has none.
-`affinity_kcal` is being added to `mold_mol::pose_columns` in its own contract PR; the
-pose table ignores a score key outside its contract, so until that lands these numbers
-reach `events.ndjson` and the run directory but not the UI.
+`affinity_kcal` is a pose-table column of its own (`mold_mol::pose_columns`, PR #62),
+so these numbers reach the table; a score key outside the contract would be ignored,
+which is what `vina_rmsd_lb`/`vina_rmsd_ub` are — run-directory diagnostics.
 """
 
 from __future__ import annotations
