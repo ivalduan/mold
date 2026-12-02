@@ -29,5 +29,9 @@ criterion.workspace = true
 name = "table"
 harness = false
 
+[[bench]]
+name = "scatter"
+harness = false
+
 [lints]
 workspace = true

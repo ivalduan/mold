@@ -179,6 +179,31 @@ impl PoseTable {
         }
     }
 
+    /// The values of the Float64 column `name`, by table row (`None` = null),
+    /// or `None` if the column is absent or not Float64.
+    pub fn floats(&self, name: &str) -> Option<&[Option<f64>]> {
+        match self.column_index(name).map(|c| &self.data[c]) {
+            Some(Data::Float64(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The values of the Boolean column `name`, by table row.
+    pub fn booleans(&self, name: &str) -> Option<&[Option<bool>]> {
+        match self.column_index(name).map(|c| &self.data[c]) {
+            Some(Data::Boolean(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The values of the String column `name`, by table row.
+    pub fn strings(&self, name: &str) -> Option<&[Option<String>]> {
+        match self.column_index(name).map(|c| &self.data[c]) {
+            Some(Data::String(v)) => Some(v),
+            _ => None,
+        }
+    }
+
     /// Table rows in sorted order. Stable: ties keep table order. Missing
     /// values (null, NaN) sort last in both directions.
     fn sorted(&self, sort: Sort) -> Vec<u32> {
