@@ -309,9 +309,17 @@ fn changing_a_gate_threshold_re_runs_the_gate_only() {
         .unwrap();
     assert_eq!(first.count(&id("gate"), ItemState::Cooked), 2);
     assert_eq!(common::worker_runs(&runs), 2, "one worker run per ligand");
-    for item in gate_rows(&first) {
-        assert!(item.iter().all(|r| r.clash_count == Some(0)));
-    }
+    // The contrast the tightened run below depends on: at the default thresholds
+    // something passes. (Not "every pose has 0 clashes" — the mock places a share
+    // of poses sloppily on purpose, so which poses clash is a property of its RNG
+    // stream, not of the gate.)
+    assert!(
+        gate_rows(&first)
+            .iter()
+            .flatten()
+            .any(|r| r.gate_pass == Some(true)),
+        "nothing passed the default gate, so `everything fails at 1.5x` proves nothing"
+    );
 
     // A clash cutoff that calls every close contact a clash: only the gate's items
     // change key.

@@ -70,6 +70,15 @@ Built. The decisions, and where each one lives in the code:
 **Co-fold's `Msa` port is optional** (`optional_broadcast_input`, graph #33), read with `ctx.inputs.opt_one_as::<Msa>("msa")?`: `None` is "no MSA node is connected". A graph without one cooks with the keys it had before the port existed; connecting MSA Query re-cooks co-fold and its dependants and nothing else; disconnecting it returns to the earlier keys, which are still cache hits. Connected, the alignment is written into the item's run directory as `msa.a3m`, staged, and named in the `JobSpec` — a worker that does not read it ignores the entry.
 
 ## Co-fold specifics
+**The cache key does not know which worker ran, or which version of it.** The built-in
+co-fold node has no `fingerprint` override, so its key is its params and its inputs —
+unlike a declared worker node, whose key includes the manifest's `model`/`model_version`
+and the environment's lock hash (`worker_node.rs`). A worker that starts producing
+different output for the same spec therefore does **not** re-cook: a run directory
+written before the change keeps serving the old poses. Found 2026-12-03 while fixing
+`mock-cofold`'s seeding, worked around by deleting the run directory. Worth closing
+before a real worker is version-bumped under a user's cache.
+
 Model version is a **worker manifest field** (pin open-weights Boltz-2; Boltz 2.1 is reportedly closed/API-only). Never bury the pin in code. `Processor::needs` reads the same manifest.
 
 **One ligand per item.** The protocol's `pose` event names no ligand, so a run whose SDF held several could not be attributed. Load Ligands generates one item per ligand; the node refuses a multi-ligand `LigandSet` rather than guessing.
@@ -125,7 +134,7 @@ A worker's `[[node]]` tables become registry kinds with no Rust per kind. The co
 - [x] Every `GateConfig` field is a parameter and reaches `geom`. (`the_gate_parameters_reach_geom`: `max_distance_to_protein = 0.01` turns every verdict to false, and the default thresholds do not.)
 
 ### Known, and deliberate
-- **Mock poses are judged on their placement.** `mock-cofold` moves the ligand as a rigid body (`workers/mock-cofold/src/place.rs`), so the chemistry it was handed survives exactly and only `clash_count` and the protein checks decide the verdict. It draws a share of poses sloppily, so a demo graph shows a mix: 184 of 300 pass on `crates/app/demo/egfr_mock_300.toml`, 265 of 790 on the RDKit chain (2026-12-02). Until it jittered every coordinate by up to 0.3 Å instead, which broke bond lengths and failed 299 of 300 poses on ligand geometry — the gate was right and the poses were not molecules. A ligand that does not already touch the receptor needs the co-fold node's `pocket` parameter: the mock will not guess a binding site. Replaying recorded Boltz-2 runs (WS-13) is what makes this row interesting.
+- **Mock poses are judged on their placement.** `mock-cofold` moves the ligand as a rigid body (`workers/mock-cofold/src/place.rs`), so the chemistry it was handed survives exactly and only `clash_count` and the protein checks decide the verdict. It draws a share of poses sloppily, so a demo graph shows a mix: 184 of 300 pass on `crates/app/demo/egfr_mock_300.toml`, 173 of 790 on the RDKit chain (re-measured 2026-12-03, after `mock-cofold` started seeding from the ligand's identity rather than its index within the invocation — `ligand_key`; it was 265 of 790 when every ligand of the series shared one ligand's placement stream). Until it jittered every coordinate by up to 0.3 Å instead, which broke bond lengths and failed 299 of 300 poses on ligand geometry — the gate was right and the poses were not molecules. A ligand that does not already touch the receptor needs the co-fold node's `pocket` parameter: the mock will not guess a binding site. Replaying recorded Boltz-2 runs (WS-13) is what makes this row interesting.
 - **`cargo test -p mold-nodes` needs `mock-cofold` built.** `CARGO_BIN_EXE_mock-cofold` is only visible to that package's own tests, so `tests/common/workers()` searches every ancestor of the test binary for the executable. `cargo test --workspace` builds it; on its own, run `cargo build -p mold-mock-cofold` first.
 - `fixtures/egfr/README.md` says the receptor has 296 residues; the file has **297** residue groups (and 2,338 atom sites, 2,317 after one conformer per altloc residue is kept). The tests assert what the file contains.
 

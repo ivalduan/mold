@@ -39,6 +39,15 @@ pub fn ligand_sdf() -> PathBuf {
     repo().join("fixtures/egfr/reference_ligand.sdf")
 }
 
+/// The seed key the worker will use for [`ligand_sdf`]'s single record: read from the
+/// file's title line, not written down here, so the parity reference cannot drift
+/// from the fixture.
+pub fn ligand_sdf_key() -> u64 {
+    let text = std::fs::read_to_string(ligand_sdf()).expect("the fixture ligand");
+    let title = text.lines().next().unwrap_or_default().trim();
+    mold_mock_cofold::ligand_key(title, 0)
+}
+
 /// The directory cargo built this package's binaries into (the worker and the SSH
 /// test doubles).
 pub fn bin_dir() -> PathBuf {
@@ -271,7 +280,7 @@ impl Processor for Cofold {
             .map(|k| Pose {
                 index: k,
                 path: mold_mock_cofold::pose_path(0, k),
-                scores: mold_mock_cofold::scores(seed, 0, u64::from(k)),
+                scores: mold_mock_cofold::scores(seed, ligand_sdf_key(), u64::from(k)),
             })
             .collect();
         Ok(Outputs::new().with("poses", Value::new(PortType::PoseSet, poses)))
