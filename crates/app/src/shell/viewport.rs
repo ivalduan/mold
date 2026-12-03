@@ -66,6 +66,10 @@ pub struct ViewportPanel {
     selected: Vec<PoseId>,
     /// Where pose fits report their re-aimed frame: the self-test measures them.
     fit_reports: Option<mpsc::Sender<FitReport>>,
+    /// The `at` of the last `Msg::FitPoses`: the instant the selection reached
+    /// this panel, which is where `FitReport::request_to_present_ms` starts.
+    /// The self-test joins its own click to that report through this.
+    last_fit_at: Option<Instant>,
     /// The first frame has been presented.
     ready: bool,
     /// Index into `PRESETS`.
@@ -116,6 +120,7 @@ impl ViewportPanel {
             poses: None,
             selected: Vec::new(),
             fit_reports: None,
+            last_fit_at: None,
             ready: false,
             preset: COMPLEX,
             background: None,
@@ -135,6 +140,7 @@ impl ViewportPanel {
             poses: None,
             selected: Vec::new(),
             fit_reports: None,
+            last_fit_at: None,
             ready: false,
             preset: COMPLEX,
             background: None,
@@ -180,6 +186,13 @@ impl ViewportPanel {
         let (sender, receiver) = mpsc::channel();
         self.fit_reports = Some(sender);
         receiver
+    }
+
+    /// When the selection of the last pose fit was delivered to this panel: the
+    /// instant `FitReport::request_to_present_ms` is measured from. The
+    /// self-test adds the two to time a click through to the presented frame.
+    pub fn last_fit_at(&self) -> Option<Instant> {
+        self.last_fit_at
     }
 
     /// The 3D background the render thread was last given (sRGB 0xRRGGBB).
@@ -281,6 +294,7 @@ impl ViewportPanel {
                 at,
                 report: self.fit_reports.clone(),
             });
+            self.last_fit_at = Some(at);
         }
         self.selected = selected;
         cx.notify();
