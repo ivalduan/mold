@@ -11,7 +11,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mold_mol::Selection;
+use mold_mol::{PoseId, Selection};
 
 use super::hub::{Connection, SelectionHub};
 use crate::bus::{PanelId, Publication};
@@ -224,6 +224,58 @@ impl ScatterView {
         // selection publishes nothing.
         self.publish(selection, cx);
         cx.notify();
+    }
+
+    /// **A seam for the app's self-test** (WS-11), not part of the panel's API:
+    /// click the point of `pose` as a mouse would.
+    ///
+    /// Locates the point, computes its window position from the plot rect stored
+    /// at the last prepaint and the model's transform, and then runs this view's
+    /// own [`Self::mouse_down`] and [`Self::mouse_up`] with synthesized GPUI
+    /// events — the same path a real click takes, so what the app measures is
+    /// the product's chain: click → [`ScatterModel::release`] → the selection
+    /// bus → the 3D view's re-aim.
+    ///
+    /// Returns the pose the click selected: `pose` itself, unless another point
+    /// is pixel-coincident with it and earlier in table order, which the hit
+    /// test prefers (the same pose a user clicking there would get). `None` if
+    /// `pose` is not plotted, or if no frame has been painted yet — `rect` is
+    /// only set during prepaint, so the plot must have painted once.
+    ///
+    /// Why not GPUI's own test support: GPUI Kit's `test-support` feature would
+    /// unify into every Windows `cargo test --workspace` build of the whole GPUI
+    /// tree (`ui-viewport` included), which this tree deliberately does not do
+    /// (see this crate's `CLAUDE.md`). It would also measure the wrong thing:
+    /// the acceptance test is about the real window, the real bus and the real
+    /// render thread, which is the app's `--self-test`, not a headless harness.
+    pub fn click_pose_for_test(&mut self, pose: PoseId, cx: &mut Context<Self>) -> Option<PoseId> {
+        let rect = self.rect.get()?;
+        let i = self.model.point_of(pose)?;
+        let p = *self.model.points().get(i)?;
+        let t = self.model.transform(rect);
+        let at = t.to_screen(p.x, p.y);
+        let hit = self.model.hit_test(&t, at, HIT_RADIUS_PX)?;
+        let hit = self.model.points()[hit].pose;
+        let position = point(px(at.0), px(at.1));
+        self.mouse_down(
+            &MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            },
+            cx,
+        );
+        self.mouse_up(
+            &MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            },
+            cx,
+        );
+        Some(hit)
     }
 
     fn axis_picker(&self, axis: Axis, cx: &mut Context<Self>) -> Div {
