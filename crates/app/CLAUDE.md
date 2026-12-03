@@ -6,7 +6,10 @@ run, through `mold-session`).
 
 ## Scope
 - Layout hosting `ui-graph`, `ui-viewport`, `ui-panels`: **resizable splits** for now
-  (product owner, 2026-11-30): canvas | (viewport over pose table). GPUI Kit's
+  (product owner, 2026-11-30): canvas | (viewport / (pose table | plot)) — the right
+  column's bottom row splits horizontally (product owner, 2026-12-03), so all three
+  linked views stay visible at once and the scatter is not a wide short strip. Every
+  pane is resizable, so either bottom panel can be dragged to full width. GPUI Kit's
   `DockArea` can come later; tabs would hide the viewport's native surface, which
   `ui-viewport` does not handle yet.
 - Owns the runtime: the selection bus instance, and runs through `mold-session` (shared
@@ -137,7 +140,12 @@ nearest `workers/` above the executable).
   table → table alone; anything else says why in the status bar (`mold run` writes it
   to a file). Replacing the graph clears both panels.
 - **One selection bus, pose-table ids on it.** The app owns the `SelectionHub`; the
-  table and the 3D view connect to it. The 3D view maps through its `PoseView`.
+  pose table, the scatter plot and the 3D view connect to it. The 3D view maps through
+  its `PoseView`. The plot is `ui-panels`' `ScatterView` over a `ScatterModel` built
+  from a clone of the table's `PoseTable` snapshot, so it reads the pose table and
+  nothing else; `set_table` is the one place a new pose table arrives and it updates
+  both views (the plot keeps its axes where the new table has them). Its title names
+  what is plotted, since the axes are the user's choice.
 - **Another panel selects poses → the 3D view shows and frames them** (2026-12-02,
   with render's `Msg::ShowPoses` / `Msg::FitPoses`). One row or several, the same:
   exactly those poses are drawn, plus the receptor (so presets that draw it per pose,
@@ -150,6 +158,34 @@ nearest `workers/` above the executable).
   "Fit" button and View menu item still frame everything drawn (`Msg::Fit`). The clock
   starts when the selection is delivered to the 3D view (`on_selection`); the
   self-test's `fit-pose` phase holds it to 100 ms to the re-aimed frame presented.
+- **A plot click to a re-aimed 3D view, measured end to end** (the `scatter-click`
+  self-test phase, 2026-12-03, release build, RTX 5060 Laptop). The phase clicks real
+  points in the real `ScatterView` through the view's own mouse path
+  (`ScatterView::click_pose_for_test`, the one seam `ui-panels` exposes for it), so
+  what is timed is the product's chain: click → `ScatterModel::release` → the bus →
+  the 3D view's `on_selection` → `Msg::FitPoses` → the presented frame. Two numbers
+  per click — **click → re-aimed frame presented** (the product's claim, held to
+  100 ms) and the `fit-pose` phase's delivered → presented, so the bus leg is visible
+  rather than assumed. Nine clicks on the 300-pose mock recipe, on nine distinct
+  points: click → presented **min 24.8 / median 31.6 / max 38.8 ms**, delivered →
+  presented 24.8 / 31.6 / 38.7 ms, centring error 0.00 px, and the 3D view ends up
+  showing exactly the clicked pose every time. On the RDKit demo recipe (790 poses):
+  25.2 / 32.3 / 39.4 ms. **The bus leg is under 0.1 ms**: a publish reaches the
+  viewport's observer in the same effects flush, so no GPUI frame is spent on it,
+  which is why the two numbers are all but equal and the budget is really render's.
+  The two legs join exactly — the instant the viewport stamps on `Msg::FitPoses` ends
+  the first and starts render's `request_to_present_ms` (`ViewportPanel::last_fit_at`).
+- **The RDKit demo's 790 poses sit on 2 plot positions** (found 2026-12-03, not fixed
+  here: it is the mock worker's, WS-07). `mock-cofold` scores a pose from the ligand's
+  **index within the invocation** and the sample number; the chain cooks one item per
+  ligand, so that index is always 0 and `samples = 2` gives every ligand the same two
+  score sets. `affinity_pred` and `iptm` therefore take two values across the whole
+  table and the plot is two stacked points. `-Mock`'s 300 poses are one ligand × 300
+  samples, so they have 300 distinct positions. The `scatter-click` phase clicks one
+  pose per *distinct* position (the hit test picks the first of a stack, so a later
+  one would measure a click on its neighbour) and cycles through them, which is why
+  it reports nine clicks on two poses for the RDKit recipe and nine on nine for
+  `-Mock`.
 - **A 3D pick** re-aims on the picked atom on the render thread, then publishes its
   row (checked by hand 2026-11-30: a ligand click selected row 51 and scrolled the
   table to it); the 3D view ignores its own echo, so it does not refit and fight the
@@ -166,6 +202,11 @@ nearest `workers/` above the executable).
   `mold workers sync rdkit`, so the install question never shows in the demo or its
   self-test. The self-test inspects the first node with a `Structure` output and the
   first with a `LigandSet` output, not nodes by name, so it runs on either recipe.
+- **The self-test drives the plot, not the bus, for the click claim.** `fit-pose`
+  publishes a `Selection` straight onto the hub (`select_for_test`), which isolates
+  the viewport half; `scatter-click` goes through the real plot, which is the
+  acceptance test. Both phases stay: the first says where the time goes, the second
+  says the product does it.
 - **The self-test needs no screen capture**: on a locked workstation every capture is
   black, but DirectComposition still presents, so `--self-test` checks the first frame
   through the render thread's `Ready` event.
