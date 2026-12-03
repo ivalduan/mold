@@ -29,13 +29,14 @@ impl ColumnType {
 }
 
 /// Every pose-table column, in canonical order, with its dtype.
-pub const SCHEMA: [(&str, ColumnType); 13] = [
+pub const SCHEMA: [(&str, ColumnType); 14] = [
     (col::POSE_ID, ColumnType::UInt32),
     (col::LIGAND_ID, ColumnType::String),
     (col::MODEL_RANK, ColumnType::UInt32),
     (col::PLDDT, ColumnType::Float64),
     (col::IPTM, ColumnType::Float64),
     (col::AFFINITY_PRED, ColumnType::Float64),
+    (col::AFFINITY_KCAL, ColumnType::Float64),
     (col::BINDER_PROB, ColumnType::Float64),
     (col::CLASH_COUNT, ColumnType::UInt32),
     (col::STRAIN_KCAL, ColumnType::Float64),
@@ -77,8 +78,11 @@ mod tests {
     #[test]
     fn schema_matches_architecture_doc_order() {
         // docs/architecture.md, "Core data model".
-        let csv = "pose_id,ligand_id,model_rank,plddt,iptm,affinity_pred,binder_prob,\
-                   clash_count,strain_kcal,n_hbonds,n_saltbridge,pocket_rmsd,gate_pass";
+        let csv = concat!(
+            "pose_id,ligand_id,model_rank,plddt,iptm,affinity_pred,affinity_kcal,",
+            "binder_prob,clash_count,strain_kcal,n_hbonds,n_saltbridge,pocket_rmsd,",
+            "gate_pass",
+        );
         let names: Vec<&str> = SCHEMA.iter().map(|(n, _)| *n).collect();
         assert_eq!(names.join(","), csv);
     }

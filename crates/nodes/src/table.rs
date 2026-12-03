@@ -20,6 +20,8 @@ pub struct PoseRow {
     pub plddt: Option<f64>,
     pub iptm: Option<f64>,
     pub affinity_pred: Option<f64>,
+    /// A docking score, kcal/mol: **lower binds tighter**, unlike every other column.
+    pub affinity_kcal: Option<f64>,
     pub binder_prob: Option<f64>,
     pub clash_count: Option<u32>,
     pub strain_kcal: Option<f64>,
@@ -56,6 +58,7 @@ pub fn to_frame(rows: &[PoseRow]) -> DataFrame {
         Series::new(col::PLDDT.into(), f64s(|r| r.plddt)).into(),
         Series::new(col::IPTM.into(), f64s(|r| r.iptm)).into(),
         Series::new(col::AFFINITY_PRED.into(), f64s(|r| r.affinity_pred)).into(),
+        Series::new(col::AFFINITY_KCAL.into(), f64s(|r| r.affinity_kcal)).into(),
         Series::new(col::BINDER_PROB.into(), f64s(|r| r.binder_prob)).into(),
         Series::new(col::CLASH_COUNT.into(), u32s(|r| r.clash_count)).into(),
         Series::new(col::STRAIN_KCAL.into(), f64s(|r| r.strain_kcal)).into(),
@@ -115,6 +118,7 @@ pub fn from_frame(df: &DataFrame) -> Result<Vec<PoseRow>, String> {
     let plddt = f64c(col::PLDDT)?;
     let iptm = f64c(col::IPTM)?;
     let affinity_pred = f64c(col::AFFINITY_PRED)?;
+    let affinity_kcal = f64c(col::AFFINITY_KCAL)?;
     let binder_prob = f64c(col::BINDER_PROB)?;
     let clash_count = u32c(col::CLASH_COUNT)?;
     let strain_kcal = f64c(col::STRAIN_KCAL)?;
@@ -136,6 +140,7 @@ pub fn from_frame(df: &DataFrame) -> Result<Vec<PoseRow>, String> {
                 plddt: plddt[i],
                 iptm: iptm[i],
                 affinity_pred: affinity_pred[i],
+                affinity_kcal: affinity_kcal[i],
                 binder_prob: binder_prob[i],
                 clash_count: clash_count[i],
                 strain_kcal: strain_kcal[i],
@@ -171,6 +176,9 @@ mod tests {
             ligand_id: format!("L{i}"),
             model_rank: i,
             plddt: Some(0.5 + f64::from(i)),
+            // A negative value, so a sign error between the two affinity columns
+            // could not pass unnoticed.
+            affinity_kcal: Some(-7.4 - f64::from(i)),
             gate_pass: Some(i.is_multiple_of(2)),
             ..PoseRow::default()
         }

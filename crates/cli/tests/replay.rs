@@ -101,22 +101,34 @@ fn the_cli_replays_the_fixture_recipe_on_the_mock_worker() {
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines.len(), 1 + SAMPLES, "a header and one row per pose");
     assert!(lines[0].starts_with("pose_id,ligand_id,model_rank,plddt,"));
+    // By header name, not by position: inserting a contract column must not
+    // quietly move this test onto a different one.
+    let header: Vec<&str> = lines[0].split(',').collect();
+    let at = |name: &str| {
+        header
+            .iter()
+            .position(|c| *c == name)
+            .unwrap_or_else(|| panic!("the CSV has a `{name}` column: {}", lines[0]))
+    };
+    let (pose_id, ligand_id) = (at("pose_id"), at("ligand_id"));
+    let (plddt, clash_count, gate_pass) = (at("plddt"), at("clash_count"), at("gate_pass"));
     let mut passed = 0;
     for (i, line) in lines[1..].iter().enumerate() {
         let cells: Vec<&str> = line.split(',').collect();
-        assert_eq!(cells[0], i.to_string(), "pose_id is the row number");
-        assert_eq!(cells[1], "4WKQ_IRE", "the SDF record's title");
+        assert_eq!(cells.len(), header.len(), "one cell per column: {line}");
+        assert_eq!(cells[pose_id], i.to_string(), "pose_id is the row number");
+        assert_eq!(cells[ligand_id], "4WKQ_IRE", "the SDF record's title");
         // The gate judged it, and the co-fold scores survived: `plddt` and
         // `clash_count` are both filled in.
-        assert!(!cells[3].is_empty(), "plddt: {line}");
-        cells[7]
+        assert!(!cells[plddt].is_empty(), "plddt: {line}");
+        cells[clash_count]
             .parse::<u32>()
             .unwrap_or_else(|_| panic!("clash_count is a number: {line}"));
         assert!(
-            cells[12] == "true" || cells[12] == "false",
+            cells[gate_pass] == "true" || cells[gate_pass] == "false",
             "gate_pass is a verdict: {line}"
         );
-        passed += u32::from(cells[12] == "true");
+        passed += u32::from(cells[gate_pass] == "true");
     }
     // The mock places a pose as a **rigid** move of the ligand, so its chemistry is
     // always valid and the gate is judging where the pose sits. A column that was

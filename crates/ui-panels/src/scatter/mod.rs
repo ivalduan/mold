@@ -21,7 +21,8 @@ pub use axis::{AxisRange, PADDING, PlotRect, Ticks, Transform};
 
 /// Default x axis: predicted affinity as pIC50, so **higher binds tighter** and
 /// the axis needs no reversing (`mold_mol::pose_columns::AFFINITY_PRED` states
-/// the units). A docking score in kcal/mol is a different column.
+/// the units). A docking score in kcal/mol is `AFFINITY_KCAL`, a column of its
+/// own; chosen as an axis it reads backwards, since no axis here is reversed.
 pub const DEFAULT_X: &str = pose_columns::AFFINITY_PRED;
 /// Default y axis: ipTM, the interface confidence.
 pub const DEFAULT_Y: &str = pose_columns::IPTM;

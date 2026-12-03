@@ -135,11 +135,12 @@ Vina likewise produces no `plddt`, `iptm` or `binder_prob` at all — those are
 co-folding confidences, and a docking program has none.
 
 The protocol says score keys should use pose-table column names *where they mean the
-same thing*, and these do not. `affinity_kcal` is being added to
-`mold_mol::pose_columns` in its own contract PR; **the pose table ignores a score key
-outside its contract**, so until that lands these numbers reach `events.ndjson` and the
-run directory but not the UI, and a Vina pose plots as "no value" on an
-affinity-vs-confidence scatter that defaults to `affinity_pred` vs `iptm`.
+same thing*, and these do not. `affinity_kcal` is a pose-table column of its own
+(`mold_mol::pose_columns::AFFINITY_KCAL`, PR #62), so these numbers reach the table and
+the CSV. `plddt`, `iptm` and `binder_prob` stay null on this path, so a Vina pose still
+plots as "no value" on an affinity-vs-confidence scatter that defaults to
+`affinity_pred` vs `iptm`: **Vina docks, it does not co-fold**, and the confidence axis
+is Boltz-2's to fill.
 
 ## Defaults the node cannot carry
 
@@ -253,5 +254,4 @@ run `mold workers sync vina` again.
 - A **Prepare Receptor node**, so the receptor is prepared once per graph with its
   compromises visible in the editor, instead of once per ligand inside a worker.
 - Node params for exhaustiveness and the box, per the table above.
-- `affinity_kcal` as a pose-table column, or these scores never reach the UI.
 - A persistent service worker, so 300 ligands do not pay 300 receptor preparations.
