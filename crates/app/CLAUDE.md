@@ -175,17 +175,23 @@ nearest `workers/` above the executable).
   which is why the two numbers are all but equal and the budget is really render's.
   The two legs join exactly — the instant the viewport stamps on `Msg::FitPoses` ends
   the first and starts render's `request_to_present_ms` (`ViewportPanel::last_fit_at`).
-- **The RDKit demo's 790 poses sit on 2 plot positions** (found 2026-12-03, not fixed
-  here: it is the mock worker's, WS-07). `mock-cofold` scores a pose from the ligand's
-  **index within the invocation** and the sample number; the chain cooks one item per
-  ligand, so that index is always 0 and `samples = 2` gives every ligand the same two
-  score sets. `affinity_pred` and `iptm` therefore take two values across the whole
-  table and the plot is two stacked points. `-Mock`'s 300 poses are one ligand × 300
-  samples, so they have 300 distinct positions. The `scatter-click` phase clicks one
-  pose per *distinct* position (the hit test picks the first of a stack, so a later
-  one would measure a click on its neighbour) and cycles through them, which is why
-  it reports nine clicks on two poses for the RDKit recipe and nine on nine for
-  `-Mock`.
+- **The RDKit demo's 790 poses once sat on 2 plot positions** (found 2026-12-03 by
+  the phase below, fixed the same day in `mock-cofold`). It seeded both a pose's
+  scores and its placement from the ligand's **index within the invocation**, and the
+  chain cooks one item per ligand, so that index was always 0 and all 395 ligands got
+  one ligand's numbers. Seeded from the ligand's SDF title instead, the demo plots
+  **790 of 790 poses at 790 distinct positions**. The `scatter-click` phase still
+  clicks one pose per *distinct* position and cycles through them (the hit test picks
+  the first of a stack, so a later one would silently measure a click on its
+  neighbour) — that is what exposed the two points, and it is how the phase reports
+  its coverage instead of hiding it.
+- **The first fit after a cold cook can miss the 100 ms budget.** Observed once in
+  three runs of the RDKit self-test, 2026-12-03: `fit rows [1]` presented its
+  re-aimed frame after **123.2 ms**, on the run that had just cooked 1189 items into
+  an empty cache (and immediately after a release build). The two reruns gave 41.6
+  and 44.0 ms, and every `scatter-click` figure stayed in the 25–40 ms band. So the
+  budget holds warm and is tight-to-failing cold; a CI gate on this phase would be
+  flaky.
 - **A 3D pick** re-aims on the picked atom on the render thread, then publishes its
   row (checked by hand 2026-11-30: a ligand click selected row 51 and scrolled the
   table to it); the 3D view ignores its own echo, so it does not refit and fight the

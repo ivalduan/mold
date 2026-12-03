@@ -237,6 +237,14 @@ fn run<W: Write>(spec: &JobSpec, out: &mut Out<W>) -> Result<(), String> {
         .iter()
         .map(|&lig| anchor_for(&arena, lig, p.pocket, receptor.as_ref(), &p.placement))
         .collect::<Result<Vec<_>, String>>()?;
+    // What seeds a ligand's scores and its placement: its identity, not its position
+    // in this SDF. The co-fold node runs one ligand per item, so the index is almost
+    // always 0 and a whole series would share one ligand's numbers (`ligand_key`).
+    let keys: Vec<u64> = read
+        .records
+        .iter()
+        .map(|r| mold_mock_cofold::ligand_key(&r.title, r.index))
+        .collect();
     let total = ligands.len() as u32 * p.samples;
     let job_id = spec.job_id.clone();
     // `fail_after = 0`: before the first event. For `orphan`, the runner then sees no
@@ -270,7 +278,7 @@ fn run<W: Write>(spec: &JobSpec, out: &mut Out<W>) -> Result<(), String> {
             std::thread::sleep(p.delay);
             let rel = PathBuf::from(pose_path(i, k));
             if p.write_files {
-                let mut rng = Rng::new(p.seed ^ 0x5EED, i as u64, u64::from(k));
+                let mut rng = Rng::new(p.seed ^ 0x5EED, keys[i], u64::from(k));
                 write_pose(
                     &arena,
                     lig,
@@ -284,7 +292,7 @@ fn run<W: Write>(spec: &JobSpec, out: &mut Out<W>) -> Result<(), String> {
                 job_id: job_id.clone(),
                 pose_index: done,
                 cif_path: rel,
-                scores: scores(p.seed, i as u64, u64::from(k)),
+                scores: scores(p.seed, keys[i], u64::from(k)),
             });
             done += 1;
             out.emit(WorkerEvent::Progress {
