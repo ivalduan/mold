@@ -42,7 +42,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mold_graph::{ArenaCodec, CodecRegistry, F64Codec, I64Codec, PortType, Registry, StringCodec};
-use mold_jobs::Workers;
+use mold_jobs::{Manifest, Workers};
 
 pub use codec::{LigandSetCodec, PoseSetCodec, PoseTableCodec};
 pub use cofold::CoFold;
@@ -265,6 +265,33 @@ pub fn codecs() -> CodecRegistry {
         .and_then(|c| c.register(PortType::Scalar, F64Codec))
         .expect("the codecs of this crate do not conflict");
     c
+}
+
+/// The worker's identity, for [`Processor::fingerprint`](mold_graph::Processor::fingerprint):
+/// its name, model, model version and environment identity (a `uv` worker's lock hash),
+/// so a new model or a new environment re-cooks instead of serving an old result
+/// (ADR-0015 §5).
+///
+/// **Both worker-running nodes use this one function**, because a cache key that knows
+/// the worker for a declared node and not for the built-in co-fold node is the worse
+/// half of the rule: the half that is wrong is the one nobody notices. Params already
+/// carry the worker's *name* (co-fold's `worker` param, a declared node's manifest), so
+/// what this adds is everything a worker can change without the recipe changing.
+pub(crate) fn worker_fingerprint(manifest: &Manifest) -> Vec<u8> {
+    let mut h = blake3::Hasher::new();
+    for part in [
+        // Not "co-fold" or "declared": the bytes are the same thing for both, and
+        // a second domain tag would only make them differ for no reason.
+        "mold-nodes/worker-node/v1",
+        &manifest.name,
+        &manifest.model,
+        manifest.model_version.as_deref().unwrap_or(""),
+        manifest.environment.identity(),
+    ] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize().as_bytes().to_vec()
 }
 
 /// A hash of `path`'s contents, for [`Processor::fingerprint`](mold_graph::Processor::fingerprint):
