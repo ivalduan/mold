@@ -9,7 +9,10 @@
 //! switching the theme to light and back reaches the panels, the canvas and the 3D
 //! background (the user's settings file is not touched). After a run: selecting a row
 //! shows that pose alone and frames it, the re-aimed frame presented within 100 ms of
-//! the selection reaching the 3D view, and so does selecting several rows.
+//! the selection reaching the 3D view, and so does selecting several rows; and then
+//! the same from the front: clicking real points in the real scatter plot (the `plot`
+//! panel's own mouse path) shows that pose in the 3D view, with click -> presented
+//! under 100 ms.
 
 use std::time::{Duration, Instant};
 
@@ -17,6 +20,9 @@ use gpui_kit::*;
 
 use super::workspace::Workspace;
 use crate::settings::Theme;
+
+/// How many points the `scatter-click` phase clicks.
+const CLICKS: usize = 9;
 
 pub fn run(cx: &mut Context<Workspace>, window: &mut Window) {
     cx.spawn_in(window, async move |this, cx| {
@@ -189,6 +195,156 @@ pub fn run(cx: &mut Context<Workspace>, window: &mut Window) {
                         latencies[latencies.len() / 2],
                         latencies.len()
                     );
+                }
+            }
+
+            // The acceptance test itself (`ui-panels`' list): a click on a real
+            // point in the real plot, through `ScatterView`'s own mouse path, to
+            // the re-aimed frame presented. Two numbers: click -> presented (the
+            // product claim, and what the 100 ms budget is about) and the
+            // `fit-pose` phase's delivered -> presented, so the bus plus a GPUI
+            // frame is visible rather than assumed.
+            if ready {
+                phase("scatter-click");
+                let fits = this.update(cx, |this, cx| this.measure_fits(cx)).ok();
+                let (what, distinct) = this
+                    .update(cx, |this, cx| this.plot_targets(cx))
+                    .unwrap_or_default();
+                println!("{what}");
+                if distinct.is_empty() {
+                    failures.push("the plot has no points to click".into());
+                }
+                // Spread the clicks over the distinct positions, then cycle
+                // through them: every click must change the selection, because
+                // the bus delivers only changes and a no-op publish reports no
+                // fit. One position only: one click is all this data allows.
+                let step = (distinct.len() / CLICKS).max(1);
+                let spread: Vec<mold_mol::PoseId> = distinct
+                    .iter()
+                    .copied()
+                    .step_by(step)
+                    .take(CLICKS)
+                    .collect();
+                let targets: Vec<mold_mol::PoseId> = match spread.len() {
+                    0 | 1 => spread,
+                    _ => spread.iter().copied().cycle().take(CLICKS).collect(),
+                };
+                let mut clicked: Vec<f32> = Vec::new();
+                let mut delivered: Vec<f32> = Vec::new();
+                let mut displaced = 0usize;
+                for (n, &pose) in targets.iter().enumerate() {
+                    // `rect` is only set during prepaint, so the first click waits
+                    // for the plot to have painted a frame.
+                    let waiting = Instant::now();
+                    let mut hit = None;
+                    let mut clicked_at = Instant::now();
+                    while hit.is_none() && waiting.elapsed() < Duration::from_secs(5) {
+                        clicked_at = Instant::now();
+                        hit = this
+                            .update(cx, |this, cx| this.click_plot_pose(pose, cx))
+                            .ok()
+                            .flatten();
+                        if hit.is_none() {
+                            wait(50).await;
+                        }
+                    }
+                    let Some(hit) = hit else {
+                        failures.push(format!("the plot has no clickable point for {pose:?}"));
+                        continue;
+                    };
+                    if hit != pose {
+                        // Two distinct data positions that land on one pixel: the
+                        // hit test prefers the earlier row, and so would a user
+                        // clicking there. Counted, not fatal; all of them would be.
+                        displaced += 1;
+                    }
+                    let Some(fits) = &fits else { continue };
+                    let mut report = None;
+                    let waiting = Instant::now();
+                    while report.is_none() && waiting.elapsed() < Duration::from_secs(5) {
+                        report = fits.try_recv().ok();
+                        if report.is_none() {
+                            wait(5).await;
+                        }
+                    }
+                    let Some(report) = report else {
+                        failures.push(format!(
+                            "clicking the point of {pose:?} reported no fit: the plot, \
+                             the bus and the 3D view are not connected"
+                        ));
+                        continue;
+                    };
+                    // The two legs meet exactly: the viewport's `at` both ends
+                    // click -> delivered and starts `request_to_present_ms`.
+                    let at = this
+                        .update(cx, |this, cx| this.last_fit_at(cx))
+                        .ok()
+                        .flatten();
+                    let to_delivered = at.map_or(f32::NAN, |at| {
+                        at.duration_since(clicked_at).as_secs_f32() * 1000.0
+                    });
+                    let to_present = to_delivered + report.request_to_present_ms;
+                    clicked.push(to_present);
+                    delivered.push(report.request_to_present_ms);
+                    let shown = settle(&this, cx, &wait, |f| f.focused == Some(hit.0)).await;
+                    println!(
+                        "click {n} on {hit:?}: {} poses, click -> re-aimed frame presented \
+                         {to_present:.1} ms (budget 100 ms) = click -> selection delivered \
+                         {to_delivered:.1} ms + delivered -> presented {:.1} ms, centring \
+                         error {:.2} px, 3D view shows {:?}",
+                        report.poses,
+                        report.request_to_present_ms,
+                        report.centring_error_px.unwrap_or(f32::NAN),
+                        shown.focused,
+                    );
+                    if shown.focused != Some(hit.0) {
+                        failures.push(format!(
+                            "clicking the point of {hit:?} left the 3D view showing {:?}",
+                            shown.focused
+                        ));
+                    }
+                    if report.poses != 1 || report.bounds.is_none() {
+                        failures.push(format!("clicking {hit:?}: fitted {report:?}"));
+                    }
+                    if !to_present.is_finite() || to_present >= 100.0 {
+                        failures.push(format!(
+                            "clicking {hit:?}: the re-aimed frame was presented \
+                             {to_present:.1} ms after the click"
+                        ));
+                    }
+                    if report.centring_error_px.is_none_or(|e| e > 2.0) {
+                        failures.push(format!(
+                            "clicking {hit:?}: framed centre off by {:?} px",
+                            report.centring_error_px
+                        ));
+                    }
+                }
+                if displaced == targets.len() && !targets.is_empty() {
+                    failures.push(
+                        "every click landed on a different pose than the one asked for: \
+                         the plot's point positions look wrong"
+                            .into(),
+                    );
+                } else if displaced > 0 {
+                    println!(
+                        "{displaced} of {} clicks hit a point stacked on the one asked for \
+                         (same pixel, earlier row)",
+                        targets.len()
+                    );
+                }
+                for (what, mut v) in [
+                    ("click -> re-aimed frame presented", clicked),
+                    ("selection delivered -> presented", delivered),
+                ] {
+                    v.sort_by(f32::total_cmp);
+                    if let (Some(min), Some(max)) = (v.first(), v.last()) {
+                        println!(
+                            "scatter click: {what} min {min:.1} / median {:.1} / max \
+                             {max:.1} ms over {} clicks",
+                            v[v.len() / 2],
+                            v.len()
+                        );
+                    }
                 }
             }
 

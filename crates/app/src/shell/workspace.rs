@@ -22,8 +22,9 @@ use mold_session::envs::Install;
 use mold_session::{Error, Host, Notice};
 use mold_ui_graph::canvas::{GraphDoc, Renderers, Vec2};
 use mold_ui_graph::view::{DefaultNodeRenderer, GraphCanvas};
+use mold_ui_panels::scatter::ScatterModel;
 use mold_ui_panels::table::PoseTableModel;
-use mold_ui_panels::view::{PoseTableView, SelectionHub};
+use mold_ui_panels::view::{PoseTableView, ScatterView, SelectionHub};
 
 use super::Args;
 use super::actions::*;
@@ -49,6 +50,8 @@ pub struct Workspace {
     /// so it outlives every panel.
     hub: Entity<SelectionHub>,
     table: Entity<PoseTableView>,
+    /// The affinity-vs-confidence plot, beside the table and on the same hub.
+    scatter: Entity<ScatterView>,
     menu_bar: Entity<AppMenuBar>,
     /// What the canvas observers are attached to; replaced with the graph.
     observers: Vec<Subscription>,
@@ -119,7 +122,9 @@ impl Workspace {
         let viewport = cx.new(|cx| ViewportPanel::new(&hub, window, cx));
         let model = PoseTableModel::from_frame(&mold_mol::pose_table::empty())
             .expect("the empty pose table has the pose-table schema");
+        let plot = ScatterModel::new(model.table().clone());
         let table = cx.new(|cx| PoseTableView::new(&hub, model, window, cx));
+        let scatter = cx.new(|cx| ScatterView::new(&hub, plot, cx));
         let menu_bar = AppMenuBar::new(cx);
 
         let workspace = cx.new(|cx| {
@@ -132,6 +137,7 @@ impl Workspace {
                 viewport,
                 hub,
                 table,
+                scatter,
                 menu_bar,
                 observers: Vec::new(),
                 modified: false,
@@ -764,7 +770,10 @@ impl Workspace {
         });
         let Ok(model) = model else { return };
         self.table_source = node.map(|n| (n.clone(), model.row_count()));
+        // The one place a new pose table arrives: both linked views read it here.
+        let plot = ScatterModel::new(model.table().clone());
         self.table.update(cx, |t, cx| t.set_model(model, cx));
+        self.scatter.update(cx, |s, cx| s.set_model(plot, cx));
     }
 
     /// The graph was replaced: nothing it showed belongs to the new one.
@@ -964,6 +973,54 @@ impl Workspace {
         });
     }
 
+    /// What the plot shows, for the self-test: a line describing it, and one
+    /// pose per **distinct plotted position**, in table order.
+    ///
+    /// Poses stacked on one position are one click, not several: the hit test
+    /// picks the first of them in table order, so asking for a later one would
+    /// measure a click on its neighbour. Keeping the first of each position
+    /// means a click lands on the pose it asks for.
+    pub(super) fn plot_targets(&self, cx: &App) -> (String, Vec<mold_mol::PoseId>) {
+        let plot = self.scatter.read(cx).model();
+        let axes = match (plot.x_axis(), plot.y_axis()) {
+            (Some(x), Some(y)) => format!("x {}, y {}", x.name, y.name),
+            _ => "no axes".to_string(),
+        };
+        let mut seen = std::collections::HashSet::new();
+        let targets: Vec<mold_mol::PoseId> = plot
+            .points()
+            .iter()
+            .filter(|p| seen.insert((p.x.to_bits(), p.y.to_bits())))
+            .map(|p| p.pose)
+            .collect();
+        let what = format!(
+            "the plot shows {} of {} poses on {axes}, at {} distinct positions",
+            plot.points().len(),
+            plot.table().len(),
+            targets.len()
+        );
+        (what, targets)
+    }
+
+    /// Click `pose`'s point in the real plot, through `ScatterView`'s own mouse
+    /// path (its one test seam). Returns the pose the click selected, which is
+    /// `pose` unless another point sits on the same pixel; `None` if the pose is
+    /// not plotted or the plot has not painted a frame yet.
+    pub(super) fn click_plot_pose(
+        &mut self,
+        pose: mold_mol::PoseId,
+        cx: &mut Context<Self>,
+    ) -> Option<mold_mol::PoseId> {
+        self.scatter
+            .update(cx, |s, cx| s.click_pose_for_test(pose, cx))
+    }
+
+    /// When the selection of the last pose fit reached the 3D view: the instant
+    /// `FitReport::request_to_present_ms` starts from.
+    pub(super) fn last_fit_at(&self, cx: &App) -> Option<std::time::Instant> {
+        self.viewport.read(cx).last_fit_at()
+    }
+
     /// Pose fits from now on report their re-aimed frame on the returned channel.
     pub(super) fn measure_fits(
         &mut self,
@@ -1102,6 +1159,15 @@ impl Render for Workspace {
             None => "Poses".to_string(),
         };
         let table_panel = chrome::panel(table_title, [], self.table.clone(), cx);
+        // The axes are the user's, so the title says what is actually plotted.
+        let plot_title = {
+            let plot = self.scatter.read(cx).model();
+            match (plot.y_axis(), plot.x_axis()) {
+                (Some(y), Some(x)) => format!("Plot · {} vs {}", y.title, x.title),
+                _ => "Poses · plot".to_string(),
+            }
+        };
+        let plot_panel = chrome::panel(plot_title, [], self.scatter.clone(), cx);
         let status = self.status_bar(cx);
         let theme = cx.theme();
         div()
@@ -1152,7 +1218,16 @@ impl Render for Workspace {
                                             .size(px(560.))
                                             .child(self.viewport.clone()),
                                     )
-                                    .child(resizable_panel().child(table_panel)),
+                                    .child(
+                                        resizable_panel().child(
+                                            // Table and plot side by side: both
+                                            // stay visible with the 3D view, and
+                                            // a plot reads badly as a wide strip.
+                                            h_resizable("bottom")
+                                                .child(resizable_panel().child(table_panel))
+                                                .child(resizable_panel().child(plot_panel)),
+                                        ),
+                                    ),
                             ),
                         ),
                 ),
