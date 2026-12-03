@@ -12,9 +12,11 @@
 //!    still running; [`collect_finish`](Processor::collect_finish) checks that every
 //!    declared output came, exactly once.
 //!
-//! **The cache key knows the worker.** [`fingerprint`](Processor::fingerprint) holds
-//! the worker's name, model, model version and environment identity (a `uv` worker's
-//! lock hash), so a new RDKit re-cooks instead of serving old results (ADR-0015 §5).
+//! **The cache key knows the worker.** [`fingerprint`](Processor::fingerprint) is
+//! [`crate::worker_fingerprint`] of the worker's manifest — name, model, model version
+//! and environment identity (a `uv` worker's lock hash) — so a new RDKit re-cooks
+//! instead of serving old results (ADR-0015 §5). The built-in co-fold node uses the
+//! same function, so the two cannot drift.
 
 use std::collections::BTreeMap;
 
@@ -39,22 +41,11 @@ pub struct WorkerNode {
 impl WorkerNode {
     /// The node `decl` declares, cooked by the worker of `manifest`.
     pub fn new(manifest: &Manifest, decl: &NodeDecl) -> Self {
-        let mut h = blake3::Hasher::new();
-        for part in [
-            "mold-nodes/worker-node/v1",
-            &manifest.name,
-            &manifest.model,
-            manifest.model_version.as_deref().unwrap_or(""),
-            manifest.environment.identity(),
-        ] {
-            h.update(&(part.len() as u64).to_le_bytes());
-            h.update(part.as_bytes());
-        }
         Self {
             decl: decl.clone(),
             worker: manifest.name.clone(),
             needs: manifest.needs(),
-            fingerprint: h.finalize().as_bytes().to_vec(),
+            fingerprint: crate::worker_fingerprint(manifest),
         }
     }
 

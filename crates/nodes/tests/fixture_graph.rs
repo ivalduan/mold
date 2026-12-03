@@ -24,7 +24,7 @@ use mold_graph::{
     Cache, CodecRegistry, Editor, Engine, ItemState, MemoryCache, NodeId, OutputRef, PortType,
     Registry, RunDirCache,
 };
-use mold_jobs::{Executors, Profiles};
+use mold_jobs::{Executors, Profiles, Workers};
 use mold_nodes::table::{self, PoseRow};
 use mold_nodes::{PoseSet, kinds};
 
@@ -93,10 +93,39 @@ fn engine(
     cache: Arc<dyn Cache>,
     g: &mold_graph::Graph,
 ) -> Engine {
-    let executors = Executors::new(Profiles::builtin(), common::workers(), root.join("runs"));
+    engine_with(reg, common::workers(), root, cache, g)
+}
+
+/// [`engine`] against particular worker manifests, for the test that changes what
+/// the worker says it is.
+fn engine_with(
+    reg: &Arc<Registry>,
+    workers: Arc<Workers>,
+    root: &Path,
+    cache: Arc<dyn Cache>,
+    g: &mold_graph::Graph,
+) -> Engine {
+    let executors = Executors::new(Profiles::builtin(), workers, root.join("runs"));
     executors
         .attach(Engine::new(reg.clone(), cache), g)
         .expect("the built-in `local` executor")
+}
+
+/// The shipped `mock-cofold` manifest with `extra` appended, loaded from `root`: a
+/// copy of the real worker that says something different about itself.
+fn restated_workers(root: &Path, extra: &str) -> Arc<Workers> {
+    let dir = root.join("workers").join("mock-cofold");
+    std::fs::create_dir_all(&dir).expect("a writable directory");
+    let manifest =
+        std::fs::read_to_string(common::repo().join("workers/mock-cofold/manifest.toml"))
+            .expect("the shipped manifest");
+    std::fs::write(dir.join("manifest.toml"), format!("{manifest}{extra}")).expect("writable");
+    let exe = std::env::current_exe().expect("the test binary's path");
+    Arc::new(
+        Workers::load_dir(&root.join("workers"))
+            .expect("a valid manifest")
+            .with_search_path(exe.ancestors().map(Path::to_path_buf).collect::<Vec<_>>()),
+    )
 }
 
 fn registry() -> Arc<Registry> {
@@ -359,6 +388,66 @@ fn changing_a_gate_threshold_re_runs_the_gate_only() {
     let back = engine(&reg, tmp.path(), cache, &g).cook(&g, &[]).unwrap();
     assert_eq!(back.count(&id("gate"), ItemState::Cached), 2);
     assert_eq!(common::worker_runs(&runs), 2);
+}
+
+/// ADR-0015 §5 for the **built-in** co-fold node, which `the_worker_is_part_of_the_cache_key`
+/// only ever proved for a *declared* worker node: a worker whose model version moved
+/// re-cooks instead of serving the poses the old one produced.
+///
+/// The recipe is byte-identical across the two cooks here. Only the worker's manifest
+/// changed, which is exactly the case no parameter can see — and the one that bit for
+/// real on 2026-12-03: a fixed `mock-cofold` kept serving the broken poses until the
+/// run directory was deleted by hand. Harmless for a mock; under a user's cache, a
+/// new Boltz-2 or a re-locked Vina silently not re-cooking is not.
+#[test]
+fn a_new_worker_version_re_cooks_the_co_fold_node() {
+    let tmp = common::TempDir::new("worker-version");
+    let runs = tmp.path().join("runs");
+    let cache: Arc<dyn Cache> = Arc::new(MemoryCache::new());
+
+    let v1 = restated_workers(
+        tmp.path(),
+        "model_version = \"1\"
+",
+    );
+    let reg = Arc::new(mold_nodes::registry_with_workers(v1.clone()));
+    let g = fixture_graph(&reg, tmp.path());
+    let first = engine_with(&reg, v1.clone(), tmp.path(), cache.clone(), &g)
+        .cook(&g, &[])
+        .unwrap();
+    assert_eq!(first.count(&id("cofold"), ItemState::Cooked), 2);
+    assert_eq!(common::worker_runs(&runs), 2, "one worker run per ligand");
+
+    // Nothing changed at all: the contrast the re-cook below depends on.
+    let same = engine_with(&reg, v1, tmp.path(), cache.clone(), &g)
+        .cook(&g, &[])
+        .unwrap();
+    assert_eq!(same.count(&id("cofold"), ItemState::Cached), 2);
+    assert_eq!(common::worker_runs(&runs), 2, "a cache hit runs no worker");
+
+    // The same worker, a new version. The graph, its params and its inputs are the
+    // bytes they were.
+    let v2 = restated_workers(
+        tmp.path(),
+        "model_version = \"2\"
+",
+    );
+    let reg2 = Arc::new(mold_nodes::registry_with_workers(v2.clone()));
+    let g2 = fixture_graph(&reg2, tmp.path());
+    assert_eq!(
+        g2.nodes[&id("cofold")].params,
+        g.nodes[&id("cofold")].params,
+        "the recipe must be identical, or this test proves nothing about the worker"
+    );
+    let upgraded = engine_with(&reg2, v2, tmp.path(), cache, &g2)
+        .cook(&g2, &[])
+        .unwrap();
+    assert_eq!(
+        upgraded.count(&id("cofold"), ItemState::Cooked),
+        2,
+        "a new model version must re-cook: the cache key has to know the worker"
+    );
+    assert_eq!(common::worker_runs(&runs), 4, "the worker ran again");
 }
 
 // ---- Restart ------------------------------------------------------------------------

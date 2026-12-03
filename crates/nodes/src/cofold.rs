@@ -13,8 +13,10 @@
 //!
 //! **The model version is not a parameter**: it is a field of the worker's manifest
 //! (`workers/<name>/manifest.toml`), so the pin lives next to the environment that
-//! honours it and never in this code. [`needs`](Processor::needs) comes from the same
-//! manifest, which is why the node is built with the [`Workers`] it will run against.
+//! honours it and never in this code. [`needs`](Processor::needs) and
+//! [`fingerprint`](Processor::fingerprint) come from the same manifest, which is why
+//! the node is built with the [`Workers`] it will run against: the cache key has to
+//! know *which* worker produced a result, not just that one was asked.
 //!
 //! **The `Msa` input is optional** (`NodeSpec::optional_broadcast_input`, graph #33).
 //! A graph with no MSA Query node still cooks, exactly as before and with exactly the
@@ -64,11 +66,18 @@ impl CoFold {
     }
 
     /// With the machine's worker manifests, so [`Processor::needs`] can report what
-    /// the worker declares (`needs_gpu`).
+    /// the worker declares (`needs_gpu`) and [`Processor::fingerprint`] can hold what
+    /// the worker is.
     pub fn with_workers(workers: Arc<Workers>) -> Self {
         Self {
             workers: Some(workers),
         }
+    }
+
+    /// The manifest of the worker this node's params name, when this build has it.
+    fn manifest(&self, params: &mold_graph::Params) -> Option<&mold_jobs::Manifest> {
+        let worker = params.str("worker").unwrap_or_default();
+        self.workers.as_ref()?.get(worker)
     }
 }
 
@@ -197,11 +206,27 @@ impl Processor for CoFold {
 
     /// What the worker's manifest declares (a GPU worker asks for a GPU).
     fn needs(&self, params: &mold_graph::Params, _: &mold_graph::Attributes) -> Needs {
-        let worker = params.str("worker").unwrap_or_default();
-        self.workers
-            .as_ref()
-            .and_then(|w| w.get(worker))
-            .map(|m| m.needs())
+        self.manifest(params).map(|m| m.needs()).unwrap_or_default()
+    }
+
+    /// The worker named by the `worker` param, as its manifest describes it
+    /// ([`crate::worker_fingerprint`]): a worker whose model or environment changed
+    /// re-cooks instead of serving the old result.
+    ///
+    /// **Why this node needs it spelled out.** The `worker` *param* is in the key
+    /// already, so switching `mock-cofold` for `vina` re-cooks. What a param cannot
+    /// see is the same worker producing different poses: a new `model_version`, or a
+    /// `uv` lock that resolved a new Boltz-2. Without this, the key was params plus
+    /// inputs, so a user who upgraded a worker kept being served the old run's poses
+    /// out of their cache — found 2026-12-03, after a fixed `mock-cofold` went on
+    /// returning the broken numbers until the run directory was deleted by hand.
+    ///
+    /// Empty without the machine's manifests ([`CoFold::new`], the headless registry):
+    /// nothing is known about the worker then, and inventing bytes for it would only
+    /// make the same cook miss in one process and hit in another.
+    fn fingerprint(&self, params: &mold_graph::Params) -> Vec<u8> {
+        self.manifest(params)
+            .map(crate::worker_fingerprint)
             .unwrap_or_default()
     }
 

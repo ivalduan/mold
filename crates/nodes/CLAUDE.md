@@ -70,14 +70,17 @@ Built. The decisions, and where each one lives in the code:
 **Co-fold's `Msa` port is optional** (`optional_broadcast_input`, graph #33), read with `ctx.inputs.opt_one_as::<Msa>("msa")?`: `None` is "no MSA node is connected". A graph without one cooks with the keys it had before the port existed; connecting MSA Query re-cooks co-fold and its dependants and nothing else; disconnecting it returns to the earlier keys, which are still cache hits. Connected, the alignment is written into the item's run directory as `msa.a3m`, staged, and named in the `JobSpec` — a worker that does not read it ignores the entry.
 
 ## Co-fold specifics
-**The cache key does not know which worker ran, or which version of it.** The built-in
-co-fold node has no `fingerprint` override, so its key is its params and its inputs —
-unlike a declared worker node, whose key includes the manifest's `model`/`model_version`
-and the environment's lock hash (`worker_node.rs`). A worker that starts producing
-different output for the same spec therefore does **not** re-cook: a run directory
-written before the change keeps serving the old poses. Found 2026-12-03 while fixing
-`mock-cofold`'s seeding, worked around by deleting the run directory. Worth closing
-before a real worker is version-bumped under a user's cache.
+**The cache key knows which worker ran, and which version of it.** `fingerprint` is
+`worker_fingerprint(manifest)` of the worker the `worker` param names: name, `model`,
+`model_version` and the environment identity (a `uv` worker's lock hash). A declared
+worker node uses **the same function** (`worker_node.rs`), so the two cannot drift —
+which they had: until 2026-12-03 the built-in node had no `fingerprint` at all, so its
+key was params plus inputs and a worker that started producing different output for the
+same spec did not re-cook. Found while fixing `mock-cofold`'s seeding, whose fix a run
+directory went on hiding until it was deleted by hand; closed before a real worker was
+version-bumped under a user's cache. Empty fingerprint without the machine's manifests
+(`CoFold::new()`, the headless registry): nothing is known about the worker there.
+Test: `a_new_worker_version_re_cooks_the_co_fold_node` (`tests/fixture_graph.rs`).
 
 Model version is a **worker manifest field** (pin open-weights Boltz-2; Boltz 2.1 is reportedly closed/API-only). Never bury the pin in code. `Processor::needs` reads the same manifest.
 
