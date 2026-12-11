@@ -281,6 +281,7 @@ fn cells(row: &PoseRow) -> Vec<String> {
         u(row.n_hbonds),
         u(row.n_saltbridge),
         f(row.pocket_rmsd),
+        f(row.ligand_rmsd),
         row.gate_pass.map(|v| v.to_string()).unwrap_or_default(),
     ]
 }
@@ -346,11 +347,12 @@ mod tests {
             concat!(
                 "pose_id,ligand_id,model_rank,plddt,iptm,affinity_pred,affinity_kcal,",
                 "binder_prob,clash_count,strain_kcal,n_hbonds,n_saltbridge,pocket_rmsd,",
+                "ligand_rmsd,",
                 "gate_pass"
             )
         );
-        assert_eq!(lines[1], "100,L0,0,0.5,,,,,0,,,,,true");
-        assert_eq!(lines[2], "101,L1,1,0.5,,,,,0,,,,,false");
+        assert_eq!(lines[1], "100,L0,0,0.5,,,,,0,,,,,,true");
+        assert_eq!(lines[2], "101,L1,1,0.5,,,,,0,,,,,,false");
         assert_eq!(lines[3], "", "a trailing newline, and no CR anywhere");
         assert!(!csv.contains('\r'));
         assert_eq!(pose_table_csv(&[]).lines().count(), 1, "header only");

@@ -28,6 +28,7 @@ pub struct PoseRow {
     pub n_hbonds: Option<u32>,
     pub n_saltbridge: Option<u32>,
     pub pocket_rmsd: Option<f64>,
+    pub ligand_rmsd: Option<f64>,
     pub gate_pass: Option<bool>,
 }
 
@@ -65,6 +66,7 @@ pub fn to_frame(rows: &[PoseRow]) -> DataFrame {
         Series::new(col::N_HBONDS.into(), u32s(|r| r.n_hbonds)).into(),
         Series::new(col::N_SALTBRIDGE.into(), u32s(|r| r.n_saltbridge)).into(),
         Series::new(col::POCKET_RMSD.into(), f64s(|r| r.pocket_rmsd)).into(),
+        Series::new(col::LIGAND_RMSD.into(), f64s(|r| r.ligand_rmsd)).into(),
         Series::new(
             col::GATE_PASS.into(),
             rows.iter()
@@ -125,6 +127,7 @@ pub fn from_frame(df: &DataFrame) -> Result<Vec<PoseRow>, String> {
     let n_hbonds = u32c(col::N_HBONDS)?;
     let n_saltbridge = u32c(col::N_SALTBRIDGE)?;
     let pocket_rmsd = f64c(col::POCKET_RMSD)?;
+    let ligand_rmsd = f64c(col::LIGAND_RMSD)?;
     let gate_pass: Vec<Option<bool>> = df
         .column(col::GATE_PASS)
         .and_then(|c| c.bool())
@@ -147,6 +150,7 @@ pub fn from_frame(df: &DataFrame) -> Result<Vec<PoseRow>, String> {
                 n_hbonds: n_hbonds[i],
                 n_saltbridge: n_saltbridge[i],
                 pocket_rmsd: pocket_rmsd[i],
+                ligand_rmsd: ligand_rmsd[i],
                 gate_pass: gate_pass[i],
             })
         })
