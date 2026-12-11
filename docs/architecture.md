@@ -74,7 +74,7 @@ Three structures carry the application. Get them right in week 1 and the panels 
 1. **Coordinate arena** (`mol`). Struct-of-arrays atoms. Positions are one contiguous `Vec<[f32; 3]>` that uploads to the GPU without a transform pass; element, residue, chain, B-factor are parallel arrays. `PoseId` indexes it. Coordinates live here and nowhere else.
 2. **Pose table** (`mol` schema). One Polars `DataFrame`, one row per pose, joined by `pose_id`. Never holds coordinates. Columns:
    ```csv
-   pose_id,ligand_id,model_rank,plddt,iptm,affinity_pred,affinity_kcal,binder_prob,clash_count,strain_kcal,n_hbonds,n_saltbridge,pocket_rmsd,gate_pass
+   pose_id,ligand_id,model_rank,plddt,iptm,affinity_pred,affinity_kcal,binder_prob,clash_count,strain_kcal,n_hbonds,n_saltbridge,pocket_rmsd,ligand_rmsd,gate_pass
    ```
 3. **Selection bus**. One `Selection` (set of `PoseId` + optional atom mask) broadcast to every panel; no panel owns it. Plot click and table click publish; the viewport subscribes and re-aims. A day-one primitive.
 
