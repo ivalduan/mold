@@ -84,7 +84,26 @@ pub mod pose_columns {
     /// Salt bridges the profiler found. Context, not a verdict.
     pub const N_SALTBRIDGE: &str = "n_saltbridge";
     /// Å from the reference pocket, once aligned. **Lower is better.**
+    ///
+    /// The receptor's measure, not the ligand's: Cα of the pocket residues after
+    /// superposition on the reference ([ADR-0007](../../../adr/0007-benchmark-target.md)).
+    /// It says how far a *co-folded* pocket moved from the crystal's, so it is
+    /// meaningful only for a worker that predicts the receptor too. A rigid-receptor
+    /// worker (AutoDock Vina, `mock-cofold`) shares one receptor across its poses and
+    /// leaves this null. For how far the ligand landed from a reference pose, which is
+    /// a different question, see [`LIGAND_RMSD`].
     pub const POCKET_RMSD: &str = "pocket_rmsd";
+    /// Å between this pose's ligand and a reference ligand, atom for atom and
+    /// **without superposing them**. **Lower is better**; 0 is the reference pose
+    /// itself.
+    ///
+    /// The redock number: it answers "did the program put the ligand back where the
+    /// crystal has it", so it is reported *in the receptor's frame* — superposing the
+    /// two first would absorb exactly the placement error being measured. Null unless
+    /// the pose's ligand is the same molecule as the reference, so across a congeneric
+    /// series only the reference ligand's own poses carry a value. Distinct from
+    /// [`POCKET_RMSD`], which measures the receptor.
+    pub const LIGAND_RMSD: &str = "ligand_rmsd";
     /// The gate's verdict. `None` means the gate has not run.
     pub const GATE_PASS: &str = "gate_pass";
 }

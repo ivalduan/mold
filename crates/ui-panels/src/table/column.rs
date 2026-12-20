@@ -45,7 +45,7 @@ impl ColumnSpec {
 
 /// The pose-table columns in `mold_mol::pose_table::SCHEMA` order, with how
 /// each is shown. A unit test keeps names and types in step with `SCHEMA`.
-pub const COLUMNS: [ColumnSpec; 14] = [
+pub const COLUMNS: [ColumnSpec; 15] = [
     spec(
         col::POSE_ID,
         "pose",
@@ -135,6 +135,13 @@ pub const COLUMNS: [ColumnSpec; 14] = [
     spec(
         col::POCKET_RMSD,
         "pocket RMSD Å",
+        ColumnType::Float64,
+        CellFormat::Fixed(2),
+        110.0,
+    ),
+    spec(
+        col::LIGAND_RMSD,
+        "ligand RMSD Å",
         ColumnType::Float64,
         CellFormat::Fixed(2),
         110.0,

@@ -29,7 +29,7 @@ impl ColumnType {
 }
 
 /// Every pose-table column, in canonical order, with its dtype.
-pub const SCHEMA: [(&str, ColumnType); 14] = [
+pub const SCHEMA: [(&str, ColumnType); 15] = [
     (col::POSE_ID, ColumnType::UInt32),
     (col::LIGAND_ID, ColumnType::String),
     (col::MODEL_RANK, ColumnType::UInt32),
@@ -43,6 +43,7 @@ pub const SCHEMA: [(&str, ColumnType); 14] = [
     (col::N_HBONDS, ColumnType::UInt32),
     (col::N_SALTBRIDGE, ColumnType::UInt32),
     (col::POCKET_RMSD, ColumnType::Float64),
+    (col::LIGAND_RMSD, ColumnType::Float64),
     (col::GATE_PASS, ColumnType::Boolean),
 ];
 
@@ -81,7 +82,7 @@ mod tests {
         let csv = concat!(
             "pose_id,ligand_id,model_rank,plddt,iptm,affinity_pred,affinity_kcal,",
             "binder_prob,clash_count,strain_kcal,n_hbonds,n_saltbridge,pocket_rmsd,",
-            "gate_pass",
+            "ligand_rmsd,gate_pass",
         );
         let names: Vec<&str> = SCHEMA.iter().map(|(n, _)| *n).collect();
         assert_eq!(names.join(","), csv);

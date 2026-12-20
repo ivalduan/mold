@@ -86,6 +86,10 @@ pub fn pose_table(rows: usize, seed: u64) -> DataFrame {
             Column::new(col::N_HBONDS.into(), hbonds),
             Column::new(col::N_SALTBRIDGE.into(), salt),
             Column::new(col::POCKET_RMSD.into(), rmsd),
+            // All null, like `affinity_kcal`: this generator mimics a co-fold of a
+            // ligand series, and `ligand_rmsd` needs a reference pose of the *same*
+            // molecule, which a series does not have.
+            Column::new(col::LIGAND_RMSD.into(), vec![None::<f64>; n]),
             Column::new(col::GATE_PASS.into(), gate),
         ],
     )
